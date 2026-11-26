@@ -22,6 +22,7 @@ const (
 type Machine struct {
 	mu         sync.Mutex
 	done       chan struct{}
+	quirks     Quirks
 	mem        [MemSize]byte
 	disp       Display
 	rng        *rand.Rand
@@ -39,9 +40,10 @@ type Machine struct {
 
 func NewMachine(opts ...Option) *Machine {
 	m := &Machine{
-		disp: NewDummyDisplay(64, 32),
-		rng:  rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
-		done: make(chan struct{}),
+		disp:   NewDummyDisplay(64, 32),
+		rng:    rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
+		quirks: QuirksCHIP8,
+		done:   make(chan struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -302,10 +304,19 @@ func (m *Machine) evalInstr8(instr instruction) error {
 		m.regV[regX] = m.regV[regY]
 	case 0x1:
 		m.regV[regX] |= m.regV[regY]
+		if m.quirks.ResetVFBitwise {
+			m.regV[0xf] = 0
+		}
 	case 0x2:
 		m.regV[regX] &= m.regV[regY]
+		if m.quirks.ResetVFBitwise {
+			m.regV[0xf] = 0
+		}
 	case 0x3:
 		m.regV[regX] ^= m.regV[regY]
+		if m.quirks.ResetVFBitwise {
+			m.regV[0xf] = 0
+		}
 	case 0x4:
 		overflow := (int(m.regV[regY]) + int(m.regV[regX])) > math.MaxUint8
 		m.regV[regX] += m.regV[regY]
@@ -321,7 +332,9 @@ func (m *Machine) evalInstr8(instr instruction) error {
 			m.regV[0xf] = 0
 		}
 	case 0x6:
-		m.regV[regX] = m.regV[regY]
+		if m.quirks.ShiftSetVxVy {
+			m.regV[regX] = m.regV[regY]
+		}
 		shiftedBit := m.regV[regX] & 0x01
 		m.regV[regX] = m.regV[regX] >> 1
 		m.regV[0xf] = shiftedBit
@@ -333,7 +346,9 @@ func (m *Machine) evalInstr8(instr instruction) error {
 			m.regV[0xf] = 0
 		}
 	case 0xe:
-		m.regV[regX] = m.regV[regY]
+		if m.quirks.ShiftSetVxVy {
+			m.regV[regX] = m.regV[regY]
+		}
 		shiftedBit := m.regV[regX] & 0x80
 		m.regV[regX] = m.regV[regX] << 1
 		m.regV[0xf] = shiftedBit >> 7
@@ -363,7 +378,11 @@ func (m *Machine) evalInstrA(instr instruction) error {
 }
 
 func (m *Machine) evalInstrB(instr instruction) error {
-	m.pc = instr.address() + uint16(m.regV[0x0])
+	var regX uint8 = 0
+	if m.quirks.JumpTopNibbleVx {
+		regX = instr.nibble(1)
+	}
+	m.pc = instr.address() + uint16(m.regV[regX])
 	return nil
 }
 
@@ -462,7 +481,9 @@ func (m *Machine) evalInstrF(instr instruction) error {
 		for i := range regX + 1 {
 			m.mem[m.regI+uint16(i)] = m.regV[i]
 		}
-		m.regI += uint16(regX) + 1
+		if m.quirks.IncrementI {
+			m.regI += uint16(regX) + 1
+		}
 	case 0x65:
 		if m.regI+uint16(regX) >= MemSize {
 			return errors.New("read past end of memory")
@@ -470,7 +491,9 @@ func (m *Machine) evalInstrF(instr instruction) error {
 		for i := range regX + 1 {
 			m.regV[i] = m.mem[m.regI+uint16(i)]
 		}
-		m.regI += uint16(regX) + 1
+		if m.quirks.IncrementI {
+			m.regI += uint16(regX) + 1
+		}
 	default:
 		return fmt.Errorf("unknown instruction: %04x", instr.all())
 	}
