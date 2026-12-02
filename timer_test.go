@@ -26,10 +26,11 @@ func setTimers(m *Machine, delay, sound uint8) {
 	m.delayTimer, m.soundTimer = delay, sound
 }
 
-// newMachineWithOpts is newMachineWithROM, with options for the machine.
+// newMachineWithOpts is newMachineWithROM, with options for the machine. A
+// WithQuirks among them replaces testQuirks.
 func newMachineWithOpts(t *testing.T, rom []byte, opts ...Option) *Machine {
 	t.Helper()
-	m := NewMachine(opts...)
+	m := NewMachine(append([]Option{WithQuirks(testQuirks)}, opts...)...)
 	t.Cleanup(m.Close)
 	if err := m.Load(bytes.NewReader(rom)); err != nil {
 		t.Fatalf("loading program: %s", err)

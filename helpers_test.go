@@ -25,11 +25,20 @@ func litPixels(f *Framebuffer) int {
 	return n
 }
 
+// testQuirks is the CHIP-8 preset without the display wait. Most tests step a machine
+// that nothing ticks, and with the wait every draw would repeat forever. Tests of
+// the wait itself, and of the preset, use the real thing.
+var testQuirks = func() Quirks {
+	q := QuirksCHIP8
+	q.DisplayWait = false
+	return q
+}()
+
 // newMachineWithROM returns a machine with the given program loaded at the ROM
-// address.
+// address. It has testQuirks, so draws don't wait for a tick.
 func newMachineWithROM(t *testing.T, rom []byte) *Machine {
 	t.Helper()
-	m := NewMachine()
+	m := NewMachine(WithQuirks(testQuirks))
 	if err := m.Load(bytes.NewReader(rom)); err != nil {
 		t.Fatalf("loading program: %s", err)
 	}

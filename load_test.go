@@ -21,7 +21,7 @@ func TestNewMachineFramebufferDefaults(t *testing.T) {
 }
 
 func TestMachineDrawReachesFramebuffer(t *testing.T) {
-	m := NewMachine()
+	m := NewMachine(WithQuirks(testQuirks))
 	// LD I, font "0"; DRW V0, V0, 5
 	if err := m.Load(bytes.NewReader([]byte{0xa0, 0x50, 0xd0, 0x05})); err != nil {
 		t.Fatal(err)
