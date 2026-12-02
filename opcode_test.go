@@ -15,12 +15,12 @@ func TestClearScreen(t *testing.T) {
 	m := newMachineWithROM(t, []byte{0xa0, 0x50, 0xd0, 0x05, 0x00, 0xe0})
 	step(t, m)
 	step(t, m)
-	if litPixels(m.disp) == 0 {
+	if litPixels(m.Framebuffer()) == 0 {
 		t.Fatalf("nothing drawn before the clear; test is not checking anything")
 	}
 	step(t, m)
-	if n := litPixels(m.disp); n != 0 {
-		t.Errorf("%d pixels lit after 00E0, want 0\n%s", n, renderDisplay(m.disp))
+	if n := litPixels(m.Framebuffer()); n != 0 {
+		t.Errorf("%d pixels lit after 00E0, want 0\n%s", n, m.Framebuffer().String())
 	}
 }
 
@@ -67,15 +67,15 @@ func TestFontGlyphs(t *testing.T) {
 						want[x] = '#'
 					}
 				}
-				if got := rowString(m.disp, uint8(y))[:8]; got != string(want) {
+				if got := m.Framebuffer().rowString(y)[:8]; got != string(want) {
 					t.Errorf("row %d = %q, want %q", y, got, want)
 				}
 			}
-			if got := rowString(m.disp, 5)[:8]; got != "........" {
+			if got := m.Framebuffer().rowString(5)[:8]; got != "........" {
 				t.Errorf("row 5 = %q, want blank", got)
 			}
 			// Nothing else may be lit anywhere on the display
-			if n := litPixels(m.disp); n != wantLit {
+			if n := litPixels(m.Framebuffer()); n != wantLit {
 				t.Errorf("%d pixels lit, want %d", n, wantLit)
 			}
 		})
@@ -175,7 +175,7 @@ func TestDrawZeroHeight(t *testing.T) {
 	m := newMachineWithROM(t, []byte{0x6f, 0x01, 0xd0, 0x00})
 	step(t, m)
 	step(t, m)
-	if n := litPixels(m.disp); n != 0 {
+	if n := litPixels(m.Framebuffer()); n != 0 {
 		t.Errorf("%d pixels lit, want 0", n)
 	}
 	if m.regV[0xf] != 0 {
@@ -223,7 +223,7 @@ func TestDrawSpriteMemoryBounds(t *testing.T) {
 			}
 			if tt.wantErr {
 				wantErrContaining(t, err, "memory")
-				if n := litPixels(m.disp); n != 0 {
+				if n := litPixels(m.Framebuffer()); n != 0 {
 					t.Errorf("%d pixels drawn despite the error", n)
 				}
 				if m.regV[0xf] != 1 {
@@ -234,7 +234,7 @@ func TestDrawSpriteMemoryBounds(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %s", err)
 			}
-			if n := litPixels(m.disp); n != tt.wantLit {
+			if n := litPixels(m.Framebuffer()); n != tt.wantLit {
 				t.Errorf("%d pixels lit, want %d", n, tt.wantLit)
 			}
 			if m.regV[0xf] != 0 {
@@ -252,7 +252,7 @@ func TestDrawSpriteReadsLastByteOfMemory(t *testing.T) {
 	m.mem[MemSize-1] = 0b10100000
 	step(t, m)
 	step(t, m)
-	if got, want := rowString(m.disp, 0)[:4], "#.#."; got != want {
+	if got, want := m.Framebuffer().rowString(0)[:4], "#.#."; got != want {
 		t.Errorf("row 0 = %q, want %q", got, want)
 	}
 }
@@ -264,10 +264,10 @@ func TestDrawSpriteReadsFromI(t *testing.T) {
 	m := newMachineWithROM(t, []byte{0xa2, 0x00, 0xd0, 0x02})
 	step(t, m)
 	step(t, m)
-	if got, want := rowString(m.disp, 0)[:8], "#.#...#."; got != want { // 0xa2
+	if got, want := m.Framebuffer().rowString(0)[:8], "#.#...#."; got != want { // 0xa2
 		t.Errorf("row 0 = %q, want %q", got, want)
 	}
-	if got, want := rowString(m.disp, 1)[:8], "........"; got != want { // 0x00
+	if got, want := m.Framebuffer().rowString(1)[:8], "........"; got != want { // 0x00
 		t.Errorf("row 1 = %q, want %q", got, want)
 	}
 }
@@ -283,13 +283,13 @@ func TestDrawSpriteNearEdgeThroughMachine(t *testing.T) {
 		t.Fatalf("DRW near the edge returned an error: %s", err)
 	}
 	// Glyph "0" rows 0 and 1 (f0, 90) land on screen rows 30 and 31
-	if got, want := rowString(m.disp, 30)[56:], "....####"; got != want {
+	if got, want := m.Framebuffer().rowString(30)[56:], "....####"; got != want {
 		t.Errorf("row 30 = %q, want %q", got, want)
 	}
-	if got, want := rowString(m.disp, 31)[56:], "....#..#"; got != want {
+	if got, want := m.Framebuffer().rowString(31)[56:], "....#..#"; got != want {
 		t.Errorf("row 31 = %q, want %q", got, want)
 	}
-	if n := litPixels(m.disp); n != 6 {
+	if n := litPixels(m.Framebuffer()); n != 6 {
 		t.Errorf("%d pixels lit, want 6", n)
 	}
 }
@@ -303,11 +303,11 @@ func TestDrawSpriteStartPositionWrapsThroughMachine(t *testing.T) {
 	}
 	// (66,33) wraps to (2,1); glyph "0" is "####" over "#..#" x3 over "####"
 	for y, want := range []string{"####", "#..#", "#..#", "#..#", "####"} {
-		if got := rowString(m.disp, uint8(1+y))[2:6]; got != want {
+		if got := m.Framebuffer().rowString(1 + y)[2:6]; got != want {
 			t.Errorf("row %d = %q, want %q", 1+y, got, want)
 		}
 	}
-	if n := litPixels(m.disp); n != 14 {
+	if n := litPixels(m.Framebuffer()); n != 14 {
 		t.Errorf("%d pixels lit, want 14", n)
 	}
 }
@@ -333,14 +333,14 @@ func TestDrawSpriteClippingAndVF(t *testing.T) {
 		t.Errorf("VF = 1 after drawing a sprite whose clipped part overlaps the opposite edge")
 	}
 	// 6 from the first draw, and 3 visible pixels (2 in row 30, 1 in row 31)
-	if n := litPixels(m.disp); n != 9 {
-		t.Errorf("%d pixels lit, want 9\n%s", n, renderDisplay(m.disp))
+	if n := litPixels(m.Framebuffer()); n != 9 {
+		t.Errorf("%d pixels lit, want 9\n%s", n, m.Framebuffer().String())
 	}
 	step(t, m)
 	if m.regV[0xf] != 1 {
 		t.Errorf("VF = 0 when redrawing over the visible pixels, want 1")
 	}
-	if n := litPixels(m.disp); n != 6 {
+	if n := litPixels(m.Framebuffer()); n != 6 {
 		t.Errorf("%d pixels lit, want 6", n)
 	}
 }
@@ -847,7 +847,7 @@ func TestSkipDoesNotExecuteSkippedInstruction(t *testing.T) {
 			}
 		}},
 		{"a draw", []byte{0xd0, 0x15}, func(t *testing.T, m *Machine) {
-			if n := litPixels(m.disp); n != 0 {
+			if n := litPixels(m.Framebuffer()); n != 0 {
 				t.Errorf("%d pixels lit, a skipped DRW must draw nothing", n)
 			}
 		}},
@@ -1964,7 +1964,7 @@ func TestLoadISpriteThenDraw(t *testing.T) {
 						want += "."
 					}
 				}
-				if got := rowString(m.disp, uint8(y))[:8]; got != want {
+				if got := m.Framebuffer().rowString(y)[:8]; got != want {
 					t.Errorf("row %d = %q, want %q", y, got, want)
 				}
 			}
@@ -1974,8 +1974,8 @@ func TestLoadISpriteThenDraw(t *testing.T) {
 					n += bits.OnesCount8(r)
 				}
 				return n
-			}(); litPixels(m.disp) != wantLit {
-				t.Errorf("%d pixels lit, want %d", litPixels(m.disp), wantLit)
+			}(); litPixels(m.Framebuffer()) != wantLit {
+				t.Errorf("%d pixels lit, want %d", litPixels(m.Framebuffer()), wantLit)
 			}
 		})
 	}

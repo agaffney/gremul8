@@ -7,66 +7,40 @@ import (
 	"testing/iotest"
 )
 
-// recordingDisplay wraps a DummyDisplay and records how the machine uses it.
-type recordingDisplay struct {
-	*DummyDisplay
-	clears int
-	draws  int
-}
-
-func (d *recordingDisplay) Clear() {
-	d.clears++
-	d.DummyDisplay.Clear()
-}
-
-func (d *recordingDisplay) DrawSprite(x, y uint8, data []byte) bool {
-	d.draws++
-	return d.DummyDisplay.DrawSprite(x, y, data)
-}
-
-func TestNewMachineUsesGivenDisplay(t *testing.T) {
-	d := &recordingDisplay{DummyDisplay: NewDummyDisplay(64, 32)}
-	m := NewMachine(WithDisplay(d))
-	if d.clears == 0 {
-		t.Errorf("NewMachine did not clear the display it was given")
+func TestNewMachineFramebufferDefaults(t *testing.T) {
+	m := NewMachine()
+	if m.framebuffer == nil {
+		t.Fatalf("no framebuffer created")
 	}
+	if w, h := m.Framebuffer().Size(); w != DefaultFramebufferSizeX || h != DefaultFramebufferSizeY {
+		t.Errorf("default framebuffer is %dx%d, want %dx%d", w, h, DefaultFramebufferSizeX, DefaultFramebufferSizeY)
+	}
+	if n := litPixels(m.Framebuffer()); n != 0 {
+		t.Errorf("%d pixels lit on a new machine, want 0", n)
+	}
+}
+
+func TestMachineDrawReachesFramebuffer(t *testing.T) {
+	m := NewMachine()
 	// LD I, font "0"; DRW V0, V0, 5
 	if err := m.Load(bytes.NewReader([]byte{0xa0, 0x50, 0xd0, 0x05})); err != nil {
 		t.Fatal(err)
 	}
 	step(t, m)
 	step(t, m)
-	if d.draws != 1 {
-		t.Errorf("display saw %d draws, want 1", d.draws)
-	}
-	if litPixels(d) == 0 {
-		t.Errorf("sprite did not reach the given display")
+	if litPixels(m.Framebuffer()) == 0 {
+		t.Errorf("sprite did not reach the framebuffer")
 	}
 }
 
-func TestLoadClearsGivenDisplay(t *testing.T) {
-	d := &recordingDisplay{DummyDisplay: NewDummyDisplay(64, 32)}
-	m := NewMachine(WithDisplay(d))
-	d.DrawSprite(0, 0, []byte{0xff})
-	before := d.clears
+func TestLoadClearsFramebuffer(t *testing.T) {
+	m := NewMachine()
+	m.Framebuffer().DrawSprite(0, 0, []byte{0xff})
 	if err := m.Load(bytes.NewReader([]byte{0x12, 0x00})); err != nil {
 		t.Fatal(err)
 	}
-	if d.clears != before+1 {
-		t.Errorf("Load cleared the display %d times, want 1", d.clears-before)
-	}
-	if n := litPixels(d); n != 0 {
+	if n := litPixels(m.Framebuffer()); n != 0 {
 		t.Errorf("%d pixels lit after Load, want 0", n)
-	}
-}
-
-func TestNewMachineNilDisplayDefaults(t *testing.T) {
-	m := NewMachine()
-	if m.disp == nil {
-		t.Fatalf("no display created")
-	}
-	if w, h := m.disp.Size(); w != 64 || h != 32 {
-		t.Errorf("default display is %dx%d, want 64x32", w, h)
 	}
 }
 

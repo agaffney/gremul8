@@ -18,6 +18,7 @@ func quirksWith(others bool, set func(q *Quirks)) Quirks {
 		IncrementI:      others,
 		JumpTopNibbleVx: others,
 		ShiftSetVxVy:    others,
+		ClipSprites:     others,
 	}
 	if set != nil {
 		set(&q)
@@ -43,7 +44,7 @@ func eachQuirkConfig(t *testing.T, set func(q *Quirks, on bool), fn func(t *test
 // The option and the preset
 // ---------------------------------------------------------------------------
 
-// The CHIP-8 preset is the original COSMAC VIP behaviour for the four quirks that
+// The CHIP-8 preset is the original COSMAC VIP behaviour for the five quirks that
 // exist so far.
 func TestQuirksCHIP8Preset(t *testing.T) {
 	want := Quirks{
@@ -51,6 +52,7 @@ func TestQuirksCHIP8Preset(t *testing.T) {
 		IncrementI:      true,  // Fx55/Fx65 leave I incremented
 		JumpTopNibbleVx: false, // Bnnn adds V0
 		ShiftSetVxVy:    true,  // 8xy6/8xyE shift Vy into Vx
+		ClipSprites:     true,  // sprites are clipped at the screen edge instead of wrapping
 	}
 	if QuirksCHIP8 != want {
 		t.Errorf("QuirksCHIP8 = %+v, want %+v", QuirksCHIP8, want)
@@ -468,6 +470,116 @@ func TestQuirkJumpIgnoresTheOtherRegister(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// ClipSprites: Dxyn
+// ---------------------------------------------------------------------------
+
+// drawAt returns a machine with the given quirks, after running a program that
+// draws sprite with its top left corner at (x, y).
+func drawAt(t *testing.T, q Quirks, x, y uint8, sprite []byte) *Machine {
+	t.Helper()
+	m := newMachineWithOpts(t, []byte{
+		0xa3, 0x00, // LD I, 0x300
+		0xd0, 0x10 | uint8(len(sprite)), // DRW V0, V1, len
+	}, WithQuirks(q))
+	copy(m.mem[0x300:], sprite)
+	m.regV[0], m.regV[1] = x, y
+	step(t, m)
+	step(t, m)
+	return m
+}
+
+// With the quirk on, pixels that run off the right or bottom edge are dropped.
+// With it off, they wrap to the opposite edge. A full-width row at (60, 30) shows
+// both: columns 64-67 of rows 30 and 31 go to columns 0-3 of the same rows, and the
+// third row (32) goes to the top of the screen.
+func TestQuirkClipSprites(t *testing.T) {
+	setQ := func(q *Quirks, on bool) { q.ClipSprites = on }
+	eachQuirkConfig(t, setQ, func(t *testing.T, q Quirks, on bool) {
+		m := drawAt(t, q, 60, 30, []byte{0xff, 0xff, 0xff})
+		f := m.Framebuffer()
+		// The part that is on the screen is the same either way: rows 30 and 31, columns 60-63
+		for _, y := range []int{30, 31} {
+			if got, want := f.rowString(y)[60:], "####"; got != want {
+				t.Errorf("row %d columns 60-63 = %q, want %q", y, got, want)
+			}
+		}
+		wantLit := 8
+		if !on {
+			wantLit = 24
+		}
+		if n := litPixels(f); n != wantLit {
+			t.Errorf("%d pixels lit, want %d\n%s", n, wantLit, f)
+		}
+		// Rows 30, 31 and 0 at columns 0-3: lit only if wrapped
+		for _, y := range []int{30, 31, 0} {
+			if got, want := f.rowString(y)[:5], map[bool]string{true: ".....", false: "####."}[on]; got != want {
+				t.Errorf("row %d columns 0-4 = %q, want %q", y, got, want)
+			}
+		}
+		// The third row wraps to the top, and only there
+		if got, want := f.rowString(0)[60:], map[bool]string{true: "....", false: "####"}[on]; got != want {
+			t.Errorf("row 0 columns 60-63 = %q, want %q", got, want)
+		}
+	})
+}
+
+// The start position wraps whether or not the quirk is on, and a sprite that fits
+// after wrapping the start is not affected by the quirk.
+func TestQuirkClipSpritesStartPositionWrapsEitherWay(t *testing.T) {
+	setQ := func(q *Quirks, on bool) { q.ClipSprites = on }
+	eachQuirkConfig(t, setQ, func(t *testing.T, q Quirks, on bool) {
+		// (66, 34) is (2, 2) on a 64x32 screen
+		m := drawAt(t, q, 66, 34, []byte{0xf0, 0xf0})
+		for _, y := range []int{2, 3} {
+			if got, want := m.Framebuffer().rowString(y)[:8], "..####.."; got != want {
+				t.Errorf("row %d = %q, want %q", y, got, want)
+			}
+		}
+		if n := litPixels(m.Framebuffer()); n != 8 {
+			t.Errorf("%d pixels lit, want 8", n)
+		}
+	})
+}
+
+// A wrapped pixel can collide with a lit pixel at the opposite edge, and VF shows
+// it. With clipping the dropped pixels cannot collide with anything.
+func TestQuirkClipSpritesCollisions(t *testing.T) {
+	setQ := func(q *Quirks, on bool) { q.ClipSprites = on }
+	tests := []struct {
+		name string
+		x, y uint8
+		lit  [2]int // a pixel lit before the draw, which only wrapping reaches
+	}{
+		{"right edge to left", 60, 0, [2]int{0, 0}},
+		{"bottom edge to top", 0, 31, [2]int{0, 0}},
+		{"corner", 60, 31, [2]int{0, 0}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eachQuirkConfig(t, setQ, func(t *testing.T, q Quirks, on bool) {
+				m := newMachineWithOpts(t, []byte{
+					0xa3, 0x00, // LD I, 0x300
+					0xd0, 0x12, // DRW V0, V1, 2
+				}, WithQuirks(q))
+				m.mem[0x300], m.mem[0x301] = 0xff, 0xff
+				m.regV[0], m.regV[1], m.regV[0xf] = tt.x, tt.y, 0xaa
+				m.Framebuffer().DrawSprite(tt.lit[0], tt.lit[1], []byte{0x80})
+				step(t, m)
+				step(t, m)
+				// VF = 1 only if the pixel at (0, 0) was reached by wrapping
+				want := uint8(1)
+				if on {
+					want = 0
+				}
+				if m.regV[0xf] != want {
+					t.Errorf("VF = %d, want %d", m.regV[0xf], want)
+				}
+			})
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
 // The default quirks, with the existing behaviour they must not break
 // ---------------------------------------------------------------------------
 
@@ -497,6 +609,14 @@ func TestDefaultMachineBehavesLikeTheVIP(t *testing.T) {
 	}
 }
 
+// A machine built with no options clips sprites, as the original VIP does.
+func TestDefaultMachineClipsSprites(t *testing.T) {
+	m := drawAt(t, QuirksCHIP8, 60, 30, []byte{0xff, 0xff, 0xff})
+	if n := litPixels(m.Framebuffer()); n != 8 {
+		t.Errorf("%d pixels lit, want 8 (clipped)\n%s", n, m.Framebuffer())
+	}
+}
+
 // ---------------------------------------------------------------------------
 // The zero value
 // ---------------------------------------------------------------------------
@@ -504,7 +624,7 @@ func TestDefaultMachineBehavesLikeTheVIP(t *testing.T) {
 // A Quirks that isn't built from a preset has every quirk off, and that is not the
 // same as the CHIP-8 preset. This pins what "off" means for each quirk, so that a
 // change to it is deliberate: someone who writes WithQuirks(Quirks{IncrementI:
-// false}) to get "CHIP-8 without the I increment" instead gets all four quirks off.
+// false}) to get "CHIP-8 without the I increment" instead gets all five quirks off.
 func TestZeroQuirksTurnEverythingOff(t *testing.T) {
 	m := newMachineWithOpts(t, []byte{
 		0x81, 0x21, // OR V1, V2
@@ -538,5 +658,14 @@ func TestZeroQuirksTurnEverythingOff(t *testing.T) {
 	// 0x200 + V0 (0x10)
 	if m.pc != 0x210 {
 		t.Errorf("pc = %03x after JP V0, 200, want 210 (adds V0)", m.pc)
+	}
+}
+
+// ClipSprites is off in a zero Quirks, so sprites wrap. (CHIP-8 clips, so this is
+// another way that Quirks{} is not the CHIP-8 preset.)
+func TestZeroQuirksWrapSprites(t *testing.T) {
+	m := drawAt(t, Quirks{}, 60, 30, []byte{0xff, 0xff, 0xff})
+	if n := litPixels(m.Framebuffer()); n != 24 {
+		t.Errorf("%d pixels lit, want 24 (wrapped)\n%s", n, m.Framebuffer())
 	}
 }

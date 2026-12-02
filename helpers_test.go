@@ -9,40 +9,15 @@ import (
 
 // Shared helpers for the tests in this package.
 
-// rowString renders one row of the display as a string of '#' and '.', for
-// readable comparisons in test failures.
-func rowString(d Display, y uint8) string {
-	w, _ := d.Size()
-	out := make([]byte, w)
-	for x := range w {
-		if d.IsSet(x, y) {
-			out[x] = '#'
-		} else {
-			out[x] = '.'
-		}
-	}
-	return string(out)
-}
-
-// renderDisplay returns the display as text, one line per row, with '#' for
-// lit pixels and '.' for unlit ones.
-func renderDisplay(d Display) string {
-	_, h := d.Size()
-	var sb strings.Builder
-	for y := range h {
-		sb.WriteString(rowString(d, y))
-		sb.WriteByte('\n')
-	}
-	return sb.String()
-}
-
-// litPixels returns the number of lit pixels on the display.
-func litPixels(d Display) int {
-	w, h := d.Size()
+// litPixels returns the number of lit pixels on the display. It counts a copy, so
+// that a machine that is drawing meanwhile can't give a count of a mixed frame.
+func litPixels(f *Framebuffer) int {
+	f = f.Clone()
+	w, h := f.Size()
 	n := 0
 	for y := range h {
 		for x := range w {
-			if d.IsSet(x, y) {
+			if f.IsSet(x, y) {
 				n++
 			}
 		}

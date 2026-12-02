@@ -2,8 +2,15 @@ package gremul8
 
 import (
 	"bytes"
+	"fmt"
 	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -30,7 +37,7 @@ func testROM(t *testing.T, rom, golden string, wantSteps int) {
 	if err != nil {
 		t.Fatalf("reading expected output: %s", err)
 	}
-	if got := renderDisplay(m.disp); got != string(want) {
+	if got := m.Framebuffer().String(); got != string(want) {
 		t.Errorf("display mismatch\n--- got ---\n%s--- want ---\n%s", got, want)
 	}
 }
@@ -81,7 +88,7 @@ func TestDrawVF(t *testing.T) {
 		0xd0, 0x11, // 0x208: DRW V0, V1, 1 (somewhere new, no collision)
 		0xc0, // 0x20a: sprite data, two pixels
 	})
-	row := func() string { return rowString(m.disp, 0)[:12] }
+	row := func() string { return m.Framebuffer().rowString(0)[:12] }
 
 	step(t, m) // LD I
 	step(t, m) // first draw
@@ -333,9 +340,9 @@ func TestLoadResetsMachine(t *testing.T) {
 	// Make sure the machine is actually in a used state, or the checks below
 	// would pass without testing anything.
 	if m.regV[0] != 5 || m.regV[1] != 7 || m.regV[0xf] != 9 || m.regI == 0 ||
-		litPixels(m.disp) == 0 || m.pc != 0x20e {
+		litPixels(m.Framebuffer()) == 0 || m.pc != 0x20e {
 		t.Fatalf("setup: machine not in the expected used state (V0=%d V1=%d VF=%d I=%04x lit=%d pc=%04x)",
-			m.regV[0], m.regV[1], m.regV[0xf], m.regI, litPixels(m.disp), m.pc)
+			m.regV[0], m.regV[1], m.regV[0xf], m.regI, litPixels(m.Framebuffer()), m.pc)
 	}
 
 	if err := m.Load(bytes.NewReader([]byte{
@@ -354,7 +361,7 @@ func TestLoadResetsMachine(t *testing.T) {
 	if m.regI != 0 {
 		t.Errorf("I = %04x, want 0", m.regI)
 	}
-	if n := litPixels(m.disp); n != 0 {
+	if n := litPixels(m.Framebuffer()); n != 0 {
 		t.Errorf("%d pixels still lit, want a clear display", n)
 	}
 	if m.mem[0x208] != 0 {
@@ -372,4 +379,349 @@ func TestLoadResetsMachine(t *testing.T) {
 	if ok, err := stepNoPanic(t, m); ok { // RET
 		wantErrContaining(t, err, "empty stack")
 	}
+}
+
+// Framebuffer returns the machine's own framebuffer, not a copy: every call gives the
+// same one, and it shows what the machine draws later.
+func TestFramebufferAccessorReturnsTheLiveFramebuffer(t *testing.T) {
+	m := newMachineWithROM(t, []byte{
+		0xa0, 0x50, // LD I, font "0"
+		0xd0, 0x15, // DRW V0, V1, 5
+		0xd0, 0x15, // DRW V0, V1, 5 (erases it again)
+	})
+	f := m.Framebuffer()
+	if f != m.Framebuffer() {
+		t.Errorf("two calls returned different framebuffers")
+	}
+	step(t, m)
+	step(t, m)
+	if litPixels(f) == 0 {
+		t.Errorf("the framebuffer from before the draw doesn't show it")
+	}
+	step(t, m)
+	if n := litPixels(f); n != 0 {
+		t.Errorf("%d pixels lit after the machine erased the glyph, want 0", n)
+	}
+	// Loading a program clears the screen, and must keep the same framebuffer
+	f.DrawSprite(0, 0, []byte{0xff})
+	if err := m.Load(bytes.NewReader([]byte{0x12, 0x00})); err != nil {
+		t.Fatal(err)
+	}
+	if f != m.Framebuffer() {
+		t.Errorf("Load replaced the framebuffer, so earlier references are stale")
+	}
+	if n := litPixels(f); n != 0 {
+		t.Errorf("%d pixels lit after Load, want 0", n)
+	}
+}
+
+// A copy of the machine's screen, taken with Clone, is a snapshot: later draws don't
+// change it, and drawing on it doesn't change the machine.
+func TestFramebufferAccessorCloneIsASnapshot(t *testing.T) {
+	m := newMachineWithROM(t, []byte{
+		0xa0, 0x50, // LD I, font "0"
+		0xd0, 0x15, // DRW V0, V1, 5
+		0xd0, 0x15, // DRW V0, V1, 5 (erases it again)
+	})
+	step(t, m)
+	step(t, m)
+	drawn := m.Framebuffer().Clone()
+	want := drawn.String()
+	if litPixels(drawn) == 0 {
+		t.Fatalf("nothing drawn")
+	}
+
+	// The machine erases the glyph; the copy taken earlier still shows it
+	step(t, m)
+	if n := litPixels(m.Framebuffer()); n != 0 {
+		t.Errorf("%d pixels lit after the second draw, want 0", n)
+	}
+	if got := drawn.String(); got != want {
+		t.Errorf("a copy changed after the machine drew again\n--- got ---\n%s--- want ---\n%s", got, want)
+	}
+
+	// Drawing on a copy leaves the machine alone
+	drawn.DrawSprite(40, 20, []byte{0xff})
+	if n := litPixels(m.Framebuffer()); n != 0 {
+		t.Errorf("drawing on a copy changed the machine: %d pixels lit, want 0", n)
+	}
+}
+
+// screenWatchStartTimeout is how long watchScreens waits for its first copy before
+// it gives up. (A variable so that the test of the helper can shorten it.)
+var screenWatchStartTimeout = 5 * time.Second
+
+// watchScreens calls take in a goroutine while work runs, and fails the test if a
+// result is not one of the valid screens. It waits for the first result before it
+// starts work, so the check cannot pass just because the reader never ran.
+func watchScreens(t testing.TB, take func() string, valid []string, work func()) {
+	t.Helper()
+	var stop atomic.Bool
+	var bad atomic.Value
+	started := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var once sync.Once
+		for !stop.Load() {
+			got := take()
+			once.Do(func() { close(started) })
+			if !slices.Contains(valid, got) {
+				bad.Store(got)
+				return
+			}
+		}
+	}()
+	select {
+	case <-started:
+	case <-time.After(screenWatchStartTimeout):
+		stop.Store(true)
+		t.Errorf("no copy was taken within %s, so nothing was checked", screenWatchStartTimeout)
+		return
+	}
+	work()
+	stop.Store(true)
+	<-done
+	if got := bad.Load(); got != nil {
+		t.Errorf("a copy showed a screen the program never produces:\n%s", got)
+	}
+}
+
+// watchFramebuffer is watchScreens for the screen of a machine.
+func watchFramebuffer(t *testing.T, m *Machine, valid []string, work func()) {
+	t.Helper()
+	watchScreens(t, func() string { return m.Framebuffer().String() }, valid, work)
+}
+
+// recordingT collects the errors a helper reports, instead of failing the test.
+type recordingT struct {
+	testing.TB
+	errs []string
+}
+
+func (r *recordingT) Helper() {}
+
+func (r *recordingT) Errorf(format string, args ...any) {
+	r.errs = append(r.errs, fmt.Sprintf(format, args...))
+}
+
+// The check that makes the concurrency tests worth anything: a screen that is not
+// valid must be reported, a valid one must not be, and a reader that never gets a
+// copy must be reported instead of passing.
+func TestWatchScreens(t *testing.T) {
+	t.Run("invalid screen is reported", func(t *testing.T) {
+		r := &recordingT{TB: t}
+		watchScreens(r, func() string { return "torn" }, []string{"blank"}, func() {})
+		if len(r.errs) != 1 || !strings.Contains(r.errs[0], "never produces") {
+			t.Errorf("errors = %q, want one about a screen the program never produces", r.errs)
+		}
+	})
+	t.Run("valid screens are not reported", func(t *testing.T) {
+		r := &recordingT{TB: t}
+		var n atomic.Int64
+		watchScreens(r, func() string { n.Add(1); return "blank" }, []string{"blank"}, func() {
+			time.Sleep(time.Millisecond)
+		})
+		if len(r.errs) != 0 {
+			t.Errorf("unexpected errors: %q", r.errs)
+		}
+		if n.Load() == 0 {
+			t.Errorf("take was never called")
+		}
+	})
+	t.Run("a reader that never gets a copy is reported", func(t *testing.T) {
+		old := screenWatchStartTimeout
+		screenWatchStartTimeout = 20 * time.Millisecond
+		t.Cleanup(func() { screenWatchStartTimeout = old })
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		r := &recordingT{TB: t}
+		ran := false
+		watchScreens(r, func() string { <-release; return "blank" }, []string{"blank"}, func() { ran = true })
+		if len(r.errs) != 1 || !strings.Contains(r.errs[0], "nothing was checked") {
+			t.Errorf("errors = %q, want one saying nothing was checked", r.errs)
+		}
+		if ran {
+			t.Errorf("work ran although no copy had been taken")
+		}
+	})
+}
+
+// Taking copies while the machine runs is safe, and a copy never shows a draw that
+// is only partly done: a Dxyn runs under the machine's lock, so every copy is one of
+// the screens the program passes through.
+func TestFramebufferAccessorConcurrentWithStep(t *testing.T) {
+	rom := []byte{
+		0xa0, 0x50, // 200: LD I, font "0"
+		0xd0, 0x15, // 202: DRW V0, V1, 5 (toggles the glyph on and off)
+		0x12, 0x02, // 204: JP 202
+	}
+	// The two screens the program alternates between
+	ref := newMachineWithROM(t, rom)
+	blank := ref.Framebuffer().String()
+	step(t, ref)
+	step(t, ref)
+	glyph := ref.Framebuffer().String()
+	if blank == glyph {
+		t.Fatalf("reference screens are identical")
+	}
+
+	// Reading the screen as text, and copying it, are each one call that must see a
+	// whole frame
+	takers := map[string]func(m *Machine) string{
+		"String": func(m *Machine) string { return m.Framebuffer().String() },
+		"Clone":  func(m *Machine) string { return m.Framebuffer().Clone().String() },
+	}
+	for name, take := range takers {
+		t.Run(name, func(t *testing.T) {
+			m := newMachineWithROM(t, rom)
+			watchScreens(t, func() string { return take(m) }, []string{blank, glyph}, func() {
+				deadline := time.Now().Add(100 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					if err := m.Step(); err != nil {
+						t.Errorf("Step: %s", err)
+						return
+					}
+				}
+			})
+		})
+	}
+}
+
+// Reading single pixels, and counting the lit ones, while the machine draws. A pixel
+// is lit or not, so the pixel read can only be checked by the race detector, which
+// is what catches a missing lock in IsSet. The count is of a whole frame, so it can
+// only be the number of pixels in the blank screen or in the glyph screen, never a
+// number in between.
+func TestFramebufferReadsConcurrentWithStep(t *testing.T) {
+	rom := []byte{
+		0xa0, 0x50, // 200: LD I, font "0"
+		0xd0, 0x15, // 202: DRW V0, V1, 5 (toggles the glyph on and off)
+		0x12, 0x02, // 204: JP 202
+	}
+	ref := newMachineWithROM(t, rom)
+	blankPixel := ref.Framebuffer().IsSet(0, 0)
+	step(t, ref)
+	step(t, ref)
+	glyphPixels := litPixels(ref.Framebuffer())
+	if glyphPixels == 0 {
+		t.Fatalf("reference glyph has no pixels")
+	}
+	// The IsSet subtest is only a race check if the pixel it reads is one that the
+	// program changes
+	if ref.Framebuffer().IsSet(0, 0) == blankPixel {
+		t.Fatalf("pixel (0,0) is the same on the blank and the glyph screen, so reading it checks nothing")
+	}
+
+	tests := []struct {
+		name  string
+		take  func(f *Framebuffer) string
+		valid []string
+	}{
+		{"IsSet", func(f *Framebuffer) string { return strconv.FormatBool(f.IsSet(0, 0)) }, []string{"true", "false"}},
+		{"litPixels", func(f *Framebuffer) string { return strconv.Itoa(litPixels(f)) }, []string{"0", strconv.Itoa(glyphPixels)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newMachineWithROM(t, rom)
+			watchScreens(t, func() string { return tt.take(m.Framebuffer()) }, tt.valid, func() {
+				deadline := time.Now().Add(100 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					if err := m.Step(); err != nil {
+						t.Errorf("Step: %s", err)
+						return
+					}
+				}
+			})
+		})
+	}
+}
+
+// The same, while the program clears the screen with 00E0 and while the machine is
+// reloaded, which replaces the pixels. The program draws the glyph at two places,
+// clearing the screen in between, so a clear that doesn't happen, or a reload that
+// leaves the old screen behind, shows both glyphs at once: a screen the program
+// never produces. It holds each screen for a while, so that those screens last long
+// enough to be seen, and a reload is likely to land while one is showing.
+func TestFramebufferAccessorConcurrentWithClearAndLoad(t *testing.T) {
+	const hold = 0x220 // address of the subroutine that waits
+	rom := make([]byte, hold+10-RomAddress)
+	copy(rom, []byte{
+		0xa0, 0x50, // 200: LD I, font "0"
+		0x60, 0x00, // 202: LD V0, 0
+		0xd0, 0x15, // 204: DRW V0, V1, 5 (glyph at x = 0)
+		0x22, 0x20, // 206: CALL hold
+		0x00, 0xe0, // 208: CLS
+		0x60, 0x0a, // 20A: LD V0, 10
+		0xd0, 0x15, // 20C: DRW V0, V1, 5 (glyph at x = 10)
+		0x22, 0x20, // 20E: CALL hold
+		0x00, 0xe0, // 210: CLS
+		0x12, 0x02, // 212: JP 202
+	})
+	copy(rom[hold-RomAddress:], []byte{
+		0x6a, 0xff, // 220: LD VA, 0xff
+		0x7a, 0xff, // 222: ADD VA, 0xff (VA - 1)
+		0x3a, 0x00, // 224: SE VA, 0
+		0x12, 0x22, // 226: JP 222
+		0x00, 0xee, // 228: RET
+	})
+
+	// The screens the program passes through: blank, glyph at 0, glyph at 10
+	ref := newMachineWithROM(t, rom)
+	blank := ref.Framebuffer().String()
+	// Run until the screen satisfies done
+	advance := func(done func(screen string) bool) string {
+		t.Helper()
+		for range 10000 {
+			step(t, ref)
+			if screen := ref.Framebuffer().String(); done(screen) {
+				return screen
+			}
+		}
+		t.Fatalf("the reference program never reached the screen it was expected to")
+		return ""
+	}
+	glyph0 := advance(func(s string) bool { return s != blank })
+	advance(func(s string) bool { return s == blank })
+	glyph10 := advance(func(s string) bool { return s != blank })
+	if glyph0 == glyph10 {
+		t.Fatalf("reference screens are not all different")
+	}
+
+	m := newMachineWithROM(t, rom)
+	watchFramebuffer(t, m, []string{blank, glyph0, glyph10}, func() {
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		var loads atomic.Int64
+		firstLoad := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var once sync.Once
+			// Closed on any exit, so that the steps below never wait for a Load that failed
+			defer once.Do(func() { close(firstLoad) })
+			for !stop.Load() {
+				if err := m.Load(bytes.NewReader(rom)); err != nil {
+					t.Errorf("Load: %s", err)
+					return
+				}
+				loads.Add(1)
+				once.Do(func() { close(firstLoad) })
+				time.Sleep(time.Millisecond)
+			}
+		}()
+		<-firstLoad
+		deadline := time.Now().Add(100 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if err := m.Step(); err != nil {
+				t.Errorf("Step: %s", err)
+				break
+			}
+		}
+		stop.Store(true)
+		wg.Wait()
+		if loads.Load() == 0 {
+			t.Errorf("Load never ran, so reloading was not checked")
+		}
+	})
 }
