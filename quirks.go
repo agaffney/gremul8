@@ -5,6 +5,7 @@ type Quirks struct {
 	IncrementI      bool
 	JumpTopNibbleVx bool
 	ShiftSetVxVy    bool
+	ClipSprites     bool
 }
 
 var (
@@ -13,5 +14,6 @@ var (
 		IncrementI:      true,
 		JumpTopNibbleVx: false,
 		ShiftSetVxVy:    true,
+		ClipSprites:     true,
 	}
 )

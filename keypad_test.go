@@ -625,7 +625,7 @@ func wantScreen(t *testing.T, m *Machine, golden string) {
 	if err != nil {
 		t.Fatalf("reading expected output: %s", err)
 	}
-	if got := renderDisplay(m.disp); got != string(want) {
+	if got := m.Framebuffer().String(); got != string(want) {
 		t.Errorf("display mismatch with %s\n--- got ---\n%s--- want ---\n%s", golden, got, want)
 	}
 }
@@ -665,17 +665,17 @@ func TestKeypadROMSeesKeysReleased(t *testing.T) {
 			m.KeyDown(1)
 			m.KeyDown(6)
 			runNoTicks(t, m, 5000)
-			held := renderDisplay(m.disp)
+			held := m.Framebuffer().String()
 			m.KeyUp(1)
 			m.KeyUp(6)
 			runNoTicks(t, m, 5000)
-			if renderDisplay(m.disp) == held {
+			if m.Framebuffer().String() == held {
 				t.Errorf("screen didn't change when the keys were released")
 			}
 			m.KeyDown(1)
 			m.KeyDown(6)
 			runNoTicks(t, m, 5000)
-			if renderDisplay(m.disp) != held {
+			if m.Framebuffer().String() != held {
 				t.Errorf("screen with keys 1 and 6 pressed again differs from the first time")
 			}
 		})
@@ -690,10 +690,10 @@ func TestKeypadROMWaitForKey(t *testing.T) {
 		t.Run(fmt.Sprintf("key %X", k), func(t *testing.T) {
 			m := keypadROM(t, 3)
 			runTicking(t, m, 3000) // sits at the prompt, timers running
-			prompt := renderDisplay(m.disp)
+			prompt := m.Framebuffer().String()
 			m.KeyDown(k)
 			runTicking(t, m, 3000)
-			if got := renderDisplay(m.disp); got != prompt {
+			if got := m.Framebuffer().String(); got != prompt {
 				t.Errorf("the screen changed while the key was still held down; Fx0A should wait for the release\n%s", got)
 			}
 			m.KeyUp(k)
@@ -737,7 +737,7 @@ func TestBeepROMSignalsSOS(t *testing.T) {
 		step(t, m)
 		// The icon is drawn and the timer set a few instructions apart, so allow
 		// them to disagree briefly, but not for long.
-		if (renderDisplay(m.disp) == string(icon)) != (m.soundTimer > 0) {
+		if (m.Framebuffer().String() == string(icon)) != (m.soundTimer > 0) {
 			disagree++
 			longestDisagree = max(longestDisagree, disagree)
 		} else {
@@ -772,7 +772,7 @@ func TestBeepROMManualBuzzer(t *testing.T) {
 	if _, s := timers(m); s == 0 {
 		t.Errorf("sound timer is 0 while B is held down")
 	}
-	if got := renderDisplay(m.disp); got != string(icon) {
+	if got := m.Framebuffer().String(); got != string(icon) {
 		t.Errorf("speaker icon not shown while B is held down\n%s", got)
 	}
 	m.KeyUp(0xb)

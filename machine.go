@@ -20,27 +20,26 @@ const (
 )
 
 type Machine struct {
-	mu         sync.Mutex
-	done       chan struct{}
-	quirks     Quirks
-	mem        [MemSize]byte
-	disp       Display
-	rng        *rand.Rand
-	regV       [16]uint8
-	regI       uint16
-	pc         uint16
-	sp         uint16
-	delayTimer uint8
-	soundTimer uint8
-	autoTick   bool
-	autoTicker *time.Ticker
-	keyPressed [16]bool
-	waitKey    int
+	mu          sync.Mutex
+	done        chan struct{}
+	quirks      Quirks
+	mem         [MemSize]byte
+	framebuffer *Framebuffer
+	rng         *rand.Rand
+	regV        [16]uint8
+	regI        uint16
+	pc          uint16
+	sp          uint16
+	delayTimer  uint8
+	soundTimer  uint8
+	autoTick    bool
+	autoTicker  *time.Ticker
+	keyPressed  [16]bool
+	waitKey     int
 }
 
 func NewMachine(opts ...Option) *Machine {
 	m := &Machine{
-		disp:   NewDummyDisplay(64, 32),
 		rng:    rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
 		quirks: QuirksCHIP8,
 		done:   make(chan struct{}),
@@ -50,8 +49,14 @@ func NewMachine(opts ...Option) *Machine {
 			opt(m)
 		}
 	}
+	m.framebuffer = NewFramebuffer(DefaultFramebufferSizeX, DefaultFramebufferSizeY, m.quirks)
 	m.reset()
 	return m
+}
+
+// Framebuffer returns the framebuffer used by the machine
+func (m *Machine) Framebuffer() *Framebuffer {
+	return m.framebuffer
 }
 
 func (m *Machine) Close() {
@@ -92,7 +97,7 @@ func (m *Machine) reset() {
 	if m.autoTicker != nil {
 		m.autoTicker.Stop()
 	}
-	m.disp.Clear()
+	m.framebuffer.Clear()
 	m.mem = [MemSize]byte{}
 	m.pc = RomAddress
 	m.sp = 0
@@ -217,7 +222,7 @@ func (m *Machine) evalInstr0(instr instruction) error {
 	all := instr.all()
 	switch {
 	case all == InstrClear:
-		m.disp.Clear()
+		m.framebuffer.Clear()
 	case all == InstrReturn:
 		if m.sp == 0 {
 			return errors.New("return instruction with empty stack")
@@ -401,7 +406,7 @@ func (m *Machine) evalInstrD(instr instruction) error {
 		return errors.New("read past end of memory")
 	}
 	sprite := m.mem[m.regI : m.regI+uint16(size)]
-	if m.disp.DrawSprite(m.regV[regX], m.regV[regY], sprite) {
+	if m.framebuffer.DrawSprite(int(m.regV[regX]), int(m.regV[regY]), sprite) {
 		// Set VF to 1 on collision
 		m.regV[0xf] = 1
 	} else {
