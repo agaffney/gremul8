@@ -20,22 +20,24 @@ const (
 )
 
 type Machine struct {
-	mu          sync.Mutex
-	done        chan struct{}
-	quirks      Quirks
-	mem         [MemSize]byte
-	framebuffer *Framebuffer
-	rng         *rand.Rand
-	regV        [16]uint8
-	regI        uint16
-	pc          uint16
-	sp          uint16
-	delayTimer  uint8
-	soundTimer  uint8
-	autoTick    bool
-	autoTicker  *time.Ticker
-	keyPressed  [16]bool
-	waitKey     int
+	mu            sync.Mutex
+	done          chan struct{}
+	quirks        Quirks
+	mem           [MemSize]byte
+	framebuffer   *Framebuffer
+	rng           *rand.Rand
+	regV          [16]uint8
+	regI          uint16
+	pc            uint16
+	sp            uint16
+	delayTimer    uint8
+	soundTimer    uint8
+	autoTick      bool
+	autoTicker    *time.Ticker
+	keyPressed    [16]bool
+	waitKey       int
+	ticks         uint64
+	drawReadyTick uint64
 }
 
 func NewMachine(opts ...Option) *Machine {
@@ -107,6 +109,8 @@ func (m *Machine) reset() {
 	m.regI = 0
 	m.waitKey = -1
 	m.keyPressed = [16]bool{}
+	m.ticks = 0
+	m.drawReadyTick = 0
 	for i, ch := range BuiltinFont {
 		copy(m.mem[BuiltinFontAddress+(i*BuiltinFontWidth):], ch[:])
 	}
@@ -137,6 +141,7 @@ func (m *Machine) tick() {
 	if m.soundTimer > 0 {
 		m.soundTimer--
 	}
+	m.ticks++
 }
 
 func (m *Machine) Tick() {
@@ -172,7 +177,7 @@ func (m *Machine) Step() error {
 	// Get next instruction and evaluate it
 	instr := instruction(m.mem[m.pc : m.pc+InstructionSize])
 	// Increment program counter
-	m.pc += 2
+	m.pc += InstructionSize
 	if err := m.evalInstr(instr); err != nil {
 		return err
 	}
@@ -399,6 +404,19 @@ func (m *Machine) evalInstrC(instr instruction) error {
 }
 
 func (m *Machine) evalInstrD(instr instruction) error {
+	if m.quirks.DisplayWait {
+		// Set initial draw ready tick
+		if m.drawReadyTick == 0 {
+			m.drawReadyTick = m.ticks + 1
+		}
+		// Repeat this instruction until a tick happens
+		if m.ticks < m.drawReadyTick {
+			m.pc -= InstructionSize
+			return nil
+		}
+	}
+	// Reset drawReadyTick on return
+	defer func() { m.drawReadyTick = 0 }()
 	regX := instr.nibble(1)
 	regY := instr.nibble(2)
 	size := instr.nibble(3)

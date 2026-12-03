@@ -3,7 +3,11 @@ package gremul8
 import (
 	"bytes"
 	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // Tests for the quirks config: the preset, the option, and each quirk's effect on
@@ -19,6 +23,7 @@ func quirksWith(others bool, set func(q *Quirks)) Quirks {
 		JumpTopNibbleVx: others,
 		ShiftSetVxVy:    others,
 		ClipSprites:     others,
+		DisplayWait:     others,
 	}
 	if set != nil {
 		set(&q)
@@ -44,7 +49,7 @@ func eachQuirkConfig(t *testing.T, set func(q *Quirks, on bool), fn func(t *test
 // The option and the preset
 // ---------------------------------------------------------------------------
 
-// The CHIP-8 preset is the original COSMAC VIP behaviour for the five quirks that
+// The CHIP-8 preset is the original COSMAC VIP behaviour for the six quirks that
 // exist so far.
 func TestQuirksCHIP8Preset(t *testing.T) {
 	want := Quirks{
@@ -53,6 +58,7 @@ func TestQuirksCHIP8Preset(t *testing.T) {
 		JumpTopNibbleVx: false, // Bnnn adds V0
 		ShiftSetVxVy:    true,  // 8xy6/8xyE shift Vy into Vx
 		ClipSprites:     true,  // sprites are clipped at the screen edge instead of wrapping
+		DisplayWait:     true,  // Dxyn waits for the next timer tick
 	}
 	if QuirksCHIP8 != want {
 		t.Errorf("QuirksCHIP8 = %+v, want %+v", QuirksCHIP8, want)
@@ -483,9 +489,25 @@ func drawAt(t *testing.T, q Quirks, x, y uint8, sprite []byte) *Machine {
 	}, WithQuirks(q))
 	copy(m.mem[0x300:], sprite)
 	m.regV[0], m.regV[1] = x, y
-	step(t, m)
-	step(t, m)
+	step(t, m) // LD I
+	stepDraw(t, m)
 	return m
+}
+
+// stepDraw runs the draw at the program counter to its end. A draw that has to wait
+// for a tick gets one, since a tick from before the draw started doesn't count.
+func stepDraw(t *testing.T, m *Machine) {
+	t.Helper()
+	at := m.pc
+	step(t, m)
+	if m.pc != at {
+		return
+	}
+	m.Tick()
+	step(t, m)
+	if m.pc == at {
+		t.Fatalf("the draw at %03x is still waiting after a tick", at)
+	}
 }
 
 // With the quirk on, pixels that run off the right or bottom edge are dropped.
@@ -564,8 +586,8 @@ func TestQuirkClipSpritesCollisions(t *testing.T) {
 				m.mem[0x300], m.mem[0x301] = 0xff, 0xff
 				m.regV[0], m.regV[1], m.regV[0xf] = tt.x, tt.y, 0xaa
 				m.Framebuffer().DrawSprite(tt.lit[0], tt.lit[1], []byte{0x80})
-				step(t, m)
-				step(t, m)
+				step(t, m) // LD I
+				stepDraw(t, m)
 				// VF = 1 only if the pixel at (0, 0) was reached by wrapping
 				want := uint8(1)
 				if on {
@@ -576,6 +598,433 @@ func TestQuirkClipSpritesCollisions(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// DisplayWait: Dxyn
+// ---------------------------------------------------------------------------
+
+// displayWaitROM draws the font glyph "0" twice (the second draw erases it), then
+// halts.
+var displayWaitROM = []byte{
+	0xa0, 0x50, // 200: LD I, font "0"
+	0xd0, 0x15, // 202: DRW V0, V1, 5
+	0xd0, 0x15, // 204: DRW V0, V1, 5
+	0x12, 0x06, // 206: JP 206
+}
+
+const (
+	firstDrawPC  = 0x202 // address of the first DRW
+	secondDrawPC = 0x204 // address of the second DRW
+)
+
+// With the quirk on, a draw does nothing until a tick: the program counter stays
+// on it, however often it runs, and nothing else changes. With the quirk off it
+// draws at once.
+func TestQuirkDisplayWait(t *testing.T) {
+	setQ := func(q *Quirks, on bool) { q.DisplayWait = on }
+	eachQuirkConfig(t, setQ, func(t *testing.T, q Quirks, on bool) {
+		m := newMachineWithOpts(t, displayWaitROM, WithQuirks(q))
+		m.regV[0xf], m.regV[0], m.regV[1] = 0xaa, 3, 4
+		step(t, m) // LD I
+		if !on {
+			step(t, m)
+			if m.pc != secondDrawPC || litPixels(m.Framebuffer()) == 0 || m.regV[0xf] != 0 {
+				t.Errorf("pc = %03x, lit = %d, VF = %02x, want 204, a glyph and 0 (drawn at once)",
+					m.pc, litPixels(m.Framebuffer()), m.regV[0xf])
+			}
+			return
+		}
+		for i := range 5 {
+			step(t, m)
+			if m.pc != firstDrawPC {
+				t.Fatalf("attempt %d: pc = %03x, want %03x (still waiting)", i+1, m.pc, firstDrawPC)
+			}
+			if n := litPixels(m.Framebuffer()); n != 0 {
+				t.Fatalf("attempt %d: %d pixels lit while waiting, want 0", i+1, n)
+			}
+			if m.regV[0xf] != 0xaa {
+				t.Fatalf("attempt %d: VF = %02x while waiting, want aa (untouched)", i+1, m.regV[0xf])
+			}
+			if m.regI != BuiltinFontAddress || m.regV[0] != 3 || m.regV[1] != 4 {
+				t.Fatalf("attempt %d: registers changed while waiting", i+1)
+			}
+		}
+	})
+}
+
+// A tick lets the draw that was waiting through, and only that one: the next draw
+// starts a wait of its own, and needs a tick of its own, however many ticks came
+// before it.
+func TestQuirkDisplayWaitOneDrawPerTick(t *testing.T) {
+	setQ := func(q *Quirks, on bool) { q.DisplayWait = on }
+	eachQuirkConfig(t, setQ, func(t *testing.T, q Quirks, on bool) {
+		m := newMachineWithOpts(t, displayWaitROM, WithQuirks(q))
+		step(t, m) // LD I
+		step(t, m) // first DRW
+		if on {
+			if m.pc != firstDrawPC || litPixels(m.Framebuffer()) != 0 {
+				t.Fatalf("first draw: pc = %03x, lit = %d, want it to wait at %03x", m.pc, litPixels(m.Framebuffer()), firstDrawPC)
+			}
+			// Two ticks while it waits
+			m.Tick()
+			m.Tick()
+			step(t, m)
+		}
+		if m.pc != secondDrawPC || litPixels(m.Framebuffer()) == 0 {
+			t.Fatalf("first draw: pc = %03x, lit = %d, want 204 and a glyph", m.pc, litPixels(m.Framebuffer()))
+		}
+		step(t, m) // second DRW
+		if !on {
+			// No wait: the second draw erases the glyph at once
+			if m.pc != 0x206 || litPixels(m.Framebuffer()) != 0 {
+				t.Errorf("second draw: pc = %03x, lit = %d, want 206 and a blank screen", m.pc, litPixels(m.Framebuffer()))
+			}
+			return
+		}
+		// The second tick was not saved up for this draw
+		if m.pc != secondDrawPC || litPixels(m.Framebuffer()) == 0 {
+			t.Fatalf("second draw: pc = %03x, lit = %d, want it to wait at 204 with the glyph still showing",
+				m.pc, litPixels(m.Framebuffer()))
+		}
+		m.Tick()
+		step(t, m)
+		if m.pc != 0x206 || litPixels(m.Framebuffer()) != 0 {
+			t.Errorf("after a tick: pc = %03x, lit = %d, want 206 and a blank screen", m.pc, litPixels(m.Framebuffer()))
+		}
+	})
+}
+
+// A tick from before the draw started doesn't let it through: the draw waits for
+// the next one, as the VIP waits for the next frame.
+func TestQuirkDisplayWaitIgnoresEarlierTicks(t *testing.T) {
+	q := QuirksCHIP8
+	q.DisplayWait = true
+	m := newMachineWithOpts(t, displayWaitROM, WithQuirks(q))
+	m.Tick()
+	m.Tick()
+	step(t, m) // LD I
+	step(t, m) // DRW
+	if m.pc != firstDrawPC || litPixels(m.Framebuffer()) != 0 {
+		t.Fatalf("pc = %03x, lit = %d, want the draw to wait at %03x despite the earlier ticks", m.pc, litPixels(m.Framebuffer()), firstDrawPC)
+	}
+	m.Tick()
+	step(t, m)
+	if m.pc != secondDrawPC || litPixels(m.Framebuffer()) == 0 {
+		t.Errorf("after a tick: pc = %03x, lit = %d, want 204 and a glyph", m.pc, litPixels(m.Framebuffer()))
+	}
+}
+
+// A draw that had to wait sets VF as any draw does.
+func TestQuirkDisplayWaitStillSetsVF(t *testing.T) {
+	q := QuirksCHIP8
+	q.DisplayWait = true
+	m := newMachineWithOpts(t, displayWaitROM, WithQuirks(q))
+	step(t, m) // LD I
+	stepDraw(t, m)
+	if m.regV[0xf] != 0 {
+		t.Errorf("VF = %d after drawing on a blank screen, want 0", m.regV[0xf])
+	}
+	stepDraw(t, m) // erases the glyph: every pixel collides
+	if m.regV[0xf] != 1 {
+		t.Errorf("VF = %d after erasing the glyph, want 1", m.regV[0xf])
+	}
+}
+
+// Only Dxyn waits. Every other instruction runs without a tick, including 00E0.
+func TestQuirkDisplayWaitOnlyAffectsDraws(t *testing.T) {
+	q := QuirksCHIP8
+	q.DisplayWait = true
+	m := newMachineWithOpts(t, []byte{
+		0x00, 0xe0, // CLS
+		0x60, 0x07, // LD V0, 7
+		0xa3, 0x00, // LD I, 0x300
+		0x70, 0x01, // ADD V0, 1
+		0x80, 0x04, // ADD V0, V0
+	}, WithQuirks(q))
+	for i := range 5 {
+		step(t, m)
+		if want := uint16(0x202 + 2*i); m.pc != want {
+			t.Fatalf("instruction %d: pc = %03x, want %03x", i+1, m.pc, want)
+		}
+	}
+	if m.regV[0] != 16 {
+		t.Errorf("V0 = %d, want 16", m.regV[0])
+	}
+}
+
+// Loading a program resets the machine, and a draw that was waiting goes with the
+// rest of the state: the next program's first draw waits for one tick of its own, not
+// for however many the old one had counted.
+func TestQuirkDisplayWaitLoadForgetsTicks(t *testing.T) {
+	q := QuirksCHIP8
+	q.DisplayWait = true
+	m := newMachineWithOpts(t, displayWaitROM, WithQuirks(q))
+	for range 5 {
+		m.Tick()
+	}
+	step(t, m) // LD I
+	step(t, m) // DRW: starts to wait
+	if m.pc != firstDrawPC {
+		t.Fatalf("pc = %03x, want the draw to wait at %03x", m.pc, firstDrawPC)
+	}
+	if err := m.Load(bytes.NewReader(displayWaitROM)); err != nil {
+		t.Fatal(err)
+	}
+	step(t, m) // LD I
+	step(t, m) // DRW: waits for a new tick
+	if m.pc != firstDrawPC || litPixels(m.Framebuffer()) != 0 {
+		t.Fatalf("pc = %03x, lit = %d, want the draw to wait at %03x", m.pc, litPixels(m.Framebuffer()), firstDrawPC)
+	}
+	m.Tick()
+	step(t, m)
+	if m.pc != secondDrawPC || litPixels(m.Framebuffer()) == 0 {
+		t.Errorf("after one tick: pc = %03x, lit = %d, want 204 and a glyph", m.pc, litPixels(m.Framebuffer()))
+	}
+}
+
+// The tick that the auto-ticker produces counts as well as a call to Tick.
+func TestQuirkDisplayWaitAutoTick(t *testing.T) {
+	q := QuirksCHIP8
+	q.DisplayWait = true
+	m := newMachineWithOpts(t, displayWaitROM, WithQuirks(q), WithAutoTick(true))
+	step(t, m) // LD I
+	// The ticker fires every TickDuration (about 16ms); the margin is for a loaded machine
+	deadline := time.Now().Add(10 * time.Second)
+	for m.pc == firstDrawPC {
+		if time.Now().After(deadline) {
+			t.Fatalf("the draw never went through, pc = %03x", m.pc)
+		}
+		step(t, m)
+		time.Sleep(time.Millisecond)
+	}
+	if m.pc != secondDrawPC || litPixels(m.Framebuffer()) == 0 {
+		t.Errorf("pc = %03x, lit = %d, want 204 and a glyph", m.pc, litPixels(m.Framebuffer()))
+	}
+}
+
+// Errors in a draw are still reported once it runs. (Whether a draw that would
+// fail waits for a tick first is not pinned here.)
+func TestQuirkDisplayWaitStillReportsErrors(t *testing.T) {
+	q := QuirksCHIP8
+	q.DisplayWait = true
+	m := newMachineWithOpts(t, []byte{
+		0xaf, 0xff, // LD I, 0xfff
+		0xd0, 0x15, // DRW V0, V1, 5: reads past the end of memory
+	}, WithQuirks(q))
+	step(t, m) // LD I
+	step(t, m) // DRW: waits
+	m.Tick()
+	wantErrContaining(t, m.Step(), "past end of memory")
+}
+
+// A draw that fails leaves nothing behind: the draw after it still waits for a tick of
+// its own. (A caller can log the error and carry on, since the program counter has
+// already moved past the bad draw.)
+func TestQuirkDisplayWaitErrorLeavesNoWaitBehind(t *testing.T) {
+	q := QuirksCHIP8
+	q.DisplayWait = true
+	m := newMachineWithOpts(t, []byte{
+		0xaf, 0xff, // 200: LD I, 0xfff
+		0xd0, 0x15, // 202: DRW V0, V1, 5: reads past the end of memory
+		0xa0, 0x50, // 204: LD I, font "0"
+		0xd0, 0x15, // 206: DRW V0, V1, 5
+		0x12, 0x08, // 208: JP 208
+	}, WithQuirks(q))
+	step(t, m) // LD I
+	step(t, m) // bad DRW: waits
+	m.Tick()
+	wantErrContaining(t, m.Step(), "past end of memory")
+	if m.pc != 0x204 {
+		t.Fatalf("pc = %03x after the error, want 204", m.pc)
+	}
+	step(t, m) // LD I
+	step(t, m) // the next DRW
+	if m.pc != 0x206 || litPixels(m.Framebuffer()) != 0 {
+		t.Fatalf("pc = %03x, lit = %d, want the draw to wait at 206 for a tick of its own", m.pc, litPixels(m.Framebuffer()))
+	}
+	m.Tick()
+	step(t, m)
+	if m.pc != 0x208 || litPixels(m.Framebuffer()) == 0 {
+		t.Errorf("after a tick: pc = %03x, lit = %d, want 208 and a glyph", m.pc, litPixels(m.Framebuffer()))
+	}
+}
+
+// Ticking from another goroutine while another one runs the machine: the program
+// draws in a loop, so every tick lets exactly one draw through, and not one more.
+// Each tick is delivered only after the draw for the one before has been seen, so
+// the count of draws must equal the count of ticks at every point, not just stay
+// below it.
+func TestQuirkDisplayWaitConcurrentTicks(t *testing.T) {
+	const ticks = 20
+	q := QuirksCHIP8
+	q.DisplayWait = true
+	m := newMachineWithOpts(t, []byte{
+		0xa0, 0x50, // 200: LD I, font "0"
+		0xd0, 0x15, // 202: DRW V0, V1, 5
+		0x72, 0x01, // 204: ADD V2, 1 (counts the draws)
+		0x12, 0x02, // 206: JP 202
+	}, WithQuirks(q))
+	draws := func() int {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return int(m.regV[2])
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			if err := m.Step(); err != nil {
+				t.Errorf("Step: %s", err)
+				return
+			}
+			// Let the test goroutine run, even with a single processor
+			runtime.Gosched()
+		}
+	}()
+	defer func() {
+		stop.Store(true)
+		wg.Wait()
+	}()
+
+	// Waits until the draws reach want, giving up if the machine is starved
+	waitFor := func(want int) bool {
+		deadline := time.Now().Add(5 * time.Second)
+		for draws() < want {
+			if time.Now().After(deadline) {
+				return false
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+		return true
+	}
+	// Waits until the draw has started to wait. A tick from before that doesn't count,
+	// so the test must not deliver one while the machine is between two draws.
+	waitUntilWaiting := func() bool {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			m.mu.Lock()
+			waiting := m.drawReadyTick != 0
+			m.mu.Unlock()
+			if waiting {
+				return true
+			}
+			if time.Now().After(deadline) {
+				return false
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+	}
+	// Gives a draw that shouldn't happen a chance to happen
+	settle := func() { time.Sleep(time.Millisecond) }
+
+	if !waitUntilWaiting() {
+		t.Fatalf("the first draw never started to wait")
+	}
+	settle()
+	if n := draws(); n != 0 {
+		t.Fatalf("%d draws before the first tick, want 0", n)
+	}
+	for i := 1; i <= ticks; i++ {
+		if !waitUntilWaiting() {
+			t.Fatalf("draw %d never started to wait", i)
+		}
+		m.Tick()
+		if !waitFor(i) {
+			t.Fatalf("tick %d: the draw never went through, draws = %d", i, draws())
+		}
+		settle()
+		if n := draws(); n != i {
+			t.Fatalf("after tick %d: %d draws, want %d (one per tick)", i, n, i)
+		}
+	}
+	// The worker must reach its next draw and wait there, without a further draw
+	if !waitUntilWaiting() {
+		t.Fatalf("the draw after the last tick never started to wait")
+	}
+	settle()
+	// Read together, so the check can't see a draw that has moved on from the wait
+	m.mu.Lock()
+	pc, waiting, n := m.pc, m.drawReadyTick != 0, int(m.regV[2])
+	m.mu.Unlock()
+	if pc != 0x202 || !waiting || n != ticks {
+		t.Fatalf("at the end: pc = %03x, waiting = %v, %d draws, want 202, true, %d", pc, waiting, n, ticks)
+	}
+}
+
+// A machine built with no options waits for a tick before it draws, because the
+// default quirks are the CHIP-8 preset. The helpers that build machines for the other
+// tests turn the wait off (testQuirks), so this is what shows that the tests that use
+// them run without the real default only on purpose.
+func TestDefaultMachineWaitsForDisplay(t *testing.T) {
+	m := NewMachine()
+	if err := m.Load(bytes.NewReader(displayWaitROM)); err != nil {
+		t.Fatal(err)
+	}
+	step(t, m) // LD I
+	step(t, m) // DRW, with no tick
+	if m.pc != firstDrawPC || litPixels(m.Framebuffer()) != 0 {
+		t.Errorf("pc = %03x, lit = %d, want the draw to wait at %03x", m.pc, litPixels(m.Framebuffer()), firstDrawPC)
+	}
+	m.Tick()
+	step(t, m)
+	if m.pc != secondDrawPC || litPixels(m.Framebuffer()) == 0 {
+		t.Errorf("after a tick: pc = %03x, lit = %d, want 204 and a glyph", m.pc, litPixels(m.Framebuffer()))
+	}
+}
+
+// The machines that the test helpers build don't wait, and are otherwise the CHIP-8
+// preset.
+func TestHelperMachinesDoNotWait(t *testing.T) {
+	if testQuirks.DisplayWait {
+		t.Fatalf("testQuirks has the display wait on")
+	}
+	want := QuirksCHIP8
+	want.DisplayWait = false
+	if testQuirks != want {
+		t.Errorf("testQuirks = %+v, want the CHIP-8 preset without the wait: %+v", testQuirks, want)
+	}
+	seeded := seededMachine(1)
+	if err := seeded.Load(bytes.NewReader(displayWaitROM)); err != nil {
+		t.Fatal(err)
+	}
+	machines := map[string]*Machine{
+		"newMachineWithROM":  newMachineWithROM(t, displayWaitROM),
+		"newMachineWithOpts": newMachineWithOpts(t, displayWaitROM),
+		"seededMachine":      seeded,
+	}
+	for name, m := range machines {
+		t.Run(name, func(t *testing.T) {
+			if m.quirks != testQuirks {
+				t.Errorf("quirks = %+v, want testQuirks", m.quirks)
+			}
+			step(t, m) // LD I
+			step(t, m) // DRW, with no tick
+			if m.pc != secondDrawPC || litPixels(m.Framebuffer()) == 0 {
+				t.Errorf("pc = %03x, lit = %d, want 204 and a glyph (no wait)", m.pc, litPixels(m.Framebuffer()))
+			}
+		})
+	}
+}
+
+// A WithQuirks among the options of newMachineWithOpts replaces testQuirks, and does
+// so whichever way it is written. If the helper put its default after the options,
+// the tests that choose their quirks would silently get testQuirks instead.
+func TestHelperOptionsOverrideTestQuirks(t *testing.T) {
+	for _, q := range []Quirks{QuirksCHIP8, {}, quirksWith(true, nil)} {
+		if m := newMachineWithOpts(t, displayWaitROM, WithQuirks(q)); m.quirks != q {
+			t.Errorf("quirks = %+v, want the %+v that was asked for", m.quirks, q)
+		}
+	}
+	// Among other options, and with a later WithQuirks winning over an earlier one
+	a, b := quirksWith(true, nil), quirksWith(false, nil)
+	m := newMachineWithOpts(t, displayWaitROM, WithQuirks(a), WithAutoTick(false), WithQuirks(b))
+	if m.quirks != b {
+		t.Errorf("quirks = %+v, want the last one, %+v", m.quirks, b)
 	}
 }
 
@@ -624,7 +1073,7 @@ func TestDefaultMachineClipsSprites(t *testing.T) {
 // A Quirks that isn't built from a preset has every quirk off, and that is not the
 // same as the CHIP-8 preset. This pins what "off" means for each quirk, so that a
 // change to it is deliberate: someone who writes WithQuirks(Quirks{IncrementI:
-// false}) to get "CHIP-8 without the I increment" instead gets all five quirks off.
+// false}) to get "CHIP-8 without the I increment" instead gets all six quirks off.
 func TestZeroQuirksTurnEverythingOff(t *testing.T) {
 	m := newMachineWithOpts(t, []byte{
 		0x81, 0x21, // OR V1, V2
@@ -667,5 +1116,16 @@ func TestZeroQuirksWrapSprites(t *testing.T) {
 	m := drawAt(t, Quirks{}, 60, 30, []byte{0xff, 0xff, 0xff})
 	if n := litPixels(m.Framebuffer()); n != 24 {
 		t.Errorf("%d pixels lit, want 24 (wrapped)\n%s", n, m.Framebuffer())
+	}
+}
+
+// DisplayWait is off in a zero Quirks, so a draw doesn't wait for a tick. (CHIP-8
+// waits, so this is one more way that Quirks{} is not the CHIP-8 preset.)
+func TestZeroQuirksDoNotWaitForDisplay(t *testing.T) {
+	m := newMachineWithOpts(t, displayWaitROM, WithQuirks(Quirks{}))
+	step(t, m) // LD I
+	step(t, m) // DRW, with no tick
+	if m.pc != secondDrawPC || litPixels(m.Framebuffer()) == 0 {
+		t.Errorf("pc = %03x, lit = %d, want 204 and a glyph (no wait)", m.pc, litPixels(m.Framebuffer()))
 	}
 }

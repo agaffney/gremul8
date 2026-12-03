@@ -1563,7 +1563,7 @@ func TestStoreLoadRoundTrip(t *testing.T) {
 // seededMachine returns a machine whose random numbers come from a fixed seed, so
 // that a test sees the same sequence on every run.
 func seededMachine(seed uint64) *Machine {
-	return NewMachine(WithRng(rand.New(rand.NewPCG(seed, seed))))
+	return NewMachine(WithQuirks(testQuirks), WithRng(rand.New(rand.NewPCG(seed, seed))))
 }
 
 // draw runs a single CXKK instruction on the machine and returns the value it
