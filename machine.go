@@ -243,6 +243,9 @@ func (m *Machine) evalInstr0(instr instruction) error {
 }
 
 func (m *Machine) evalInstr1(instr instruction) error {
+	if instr.address() > MemSize-InstructionSize {
+		return errors.New("jump past end of memory")
+	}
 	m.pc = instr.address()
 	return nil
 }
@@ -250,6 +253,9 @@ func (m *Machine) evalInstr1(instr instruction) error {
 func (m *Machine) evalInstr2(instr instruction) error {
 	if m.sp/InstructionSize >= StackMaxDepth {
 		return errors.New("reached maximum stack depth")
+	}
+	if instr.address() > MemSize-InstructionSize {
+		return errors.New("call past end of memory")
 	}
 	// Write next instruction address to top of stack
 	binary.BigEndian.PutUint16(m.mem[m.sp:], m.pc)
@@ -392,7 +398,11 @@ func (m *Machine) evalInstrB(instr instruction) error {
 	if m.quirks.JumpTopNibbleVx {
 		regX = instr.nibble(1)
 	}
-	m.pc = instr.address() + uint16(m.regV[regX])
+	newAddr := instr.address() + uint16(m.regV[regX])
+	if newAddr > MemSize-InstructionSize {
+		return errors.New("jump past end of memory")
+	}
+	m.pc = newAddr
 	return nil
 }
 

@@ -291,11 +291,17 @@ func TestProgramCounterBounds(t *testing.T) {
 		}
 	})
 
+	// A jump can't go to 0xfff, but an instruction at an odd address ends there
 	t.Run("instruction split across the end", func(t *testing.T) {
-		m := newMachineWithROM(t, []byte{0x1f, 0xff}) // JP 0xfff
-		step(t, m)
+		m := newMachineWithROM(t, []byte{0x1f, 0xfd}) // JP 0xffd
+		m.mem[0xffd], m.mem[0xffe] = 0x60, 0x07       // LD V0, 7
+		step(t, m)                                    // JP
+		step(t, m)                                    // LD V0, 7
+		if m.pc != MemSize-1 {
+			t.Fatalf("pc = %04x, want %04x", m.pc, MemSize-1)
+		}
 		if ok, err := stepNoPanic(t, m); ok {
-			wantErrContaining(t, err, "end of memory")
+			wantErrContaining(t, err, "program counter past end of memory")
 		}
 	})
 }

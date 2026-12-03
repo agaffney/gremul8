@@ -2,6 +2,7 @@ package gremul8
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/bits"
 	"math/rand/v2"
@@ -139,9 +140,9 @@ func TestSimpleOpcodes(t *testing.T) {
 				t.Errorf("I = %03x, want 001", m.regI)
 			}
 		}},
-		{"1NNN jumps to 12-bit address", []byte{0x1f, 0xff}, func(t *testing.T, m *Machine) {
-			if m.pc != 0xfff {
-				t.Errorf("pc = %03x, want fff", m.pc)
+		{"1NNN jumps to the last whole instruction", []byte{0x1f, 0xfe}, func(t *testing.T, m *Machine) {
+			if m.pc != 0xffe {
+				t.Errorf("pc = %03x, want ffe", m.pc)
 			}
 		}},
 		{"1NNN jumps low", []byte{0x10, 0x00}, func(t *testing.T, m *Machine) {
@@ -1159,36 +1160,115 @@ func TestJumpV0IgnoresOtherRegisters(t *testing.T) {
 	}
 }
 
-// NNN + V0 can exceed the end of memory. The address is not wrapped to 12 bits:
-// the jump itself succeeds, and it is the next fetch that fails.
-func TestJumpV0PastEndOfMemory(t *testing.T) {
-	// LD V0, ff; JP V0, fff
-	m := newMachineWithROM(t, []byte{0x60, 0xff, 0xbf, 0xff})
-	step(t, m)
-	if ok, err := stepNoPanic(t, m); !ok || err != nil {
-		t.Fatalf("the jump itself returned %v (panicked: %v)", err, !ok)
+// 1NNN and 2NNN to the last byte of memory, which can't hold a whole instruction, are
+// errors at the jump, and leave the machine as it was: pc after the instruction, and
+// for a call, nothing pushed.
+func TestJumpAndCallPastEndOfMemory(t *testing.T) {
+	tests := []struct {
+		name string
+		rom  []byte
+		want string
+	}{
+		{"1NNN", []byte{0x1f, 0xff}, "jump past end of memory"},
+		{"2NNN", []byte{0x2f, 0xff}, "call past end of memory"},
 	}
-	if m.pc != 0x10fe {
-		t.Errorf("pc = %04x, want 10fe (fff + ff, not wrapped)", m.pc)
-	}
-	ok, err := stepNoPanic(t, m)
-	if ok {
-		wantErrContaining(t, err, "memory")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newMachineWithROM(t, tt.rom)
+			stack := m.mem[:StackMaxDepth*InstructionSize]
+			before := bytes.Clone(stack)
+			// A panic is reported by stepNoPanic; the state is still checked after it
+			_, err := stepNoPanic(t, m)
+			wantErrContaining(t, err, tt.want)
+			if m.pc != RomAddress+InstructionSize {
+				t.Errorf("pc = %04x, want %04x (the jump must not happen)", m.pc, RomAddress+InstructionSize)
+			}
+			if m.sp != 0 {
+				t.Errorf("sp = %d, want 0 (a failed call must not push)", m.sp)
+			}
+			if !bytes.Equal(stack, before) {
+				t.Errorf("the stack changed: % x, want % x", stack, before)
+			}
+		})
 	}
 }
 
-// A jump to exactly the end of memory behaves the same way.
-func TestJumpV0ToEndOfMemory(t *testing.T) {
-	// LD V0, 01; JP V0, fff
-	m := newMachineWithROM(t, []byte{0x60, 0x01, 0xbf, 0xff})
+// A call to the last whole instruction goes through and pushes the return address.
+func TestCallToLastInstruction(t *testing.T) {
+	m := newMachineWithROM(t, []byte{0x2f, 0xfe}) // CALL ffe
 	step(t, m)
-	step(t, m)
-	if m.pc != MemSize {
-		t.Errorf("pc = %04x, want %04x", m.pc, MemSize)
+	if m.pc != 0xffe || m.sp != InstructionSize {
+		t.Errorf("pc = %04x, sp = %d, want ffe and %d", m.pc, m.sp, InstructionSize)
 	}
-	ok, err := stepNoPanic(t, m)
-	if ok {
-		wantErrContaining(t, err, "memory")
+	// The return address is the instruction after the call
+	if got, want := binary.BigEndian.Uint16(m.mem[0:2]), uint16(RomAddress+InstructionSize); got != want {
+		t.Errorf("return address on the stack = %04x, want %04x", got, want)
+	}
+}
+
+// A jump to an address that can't hold a whole instruction is an error at the jump,
+// and the address is not wrapped to 12 bits. The jump doesn't happen: pc is left after the instruction, and
+// nothing else changes.
+func TestJumpV0PastEndOfMemory(t *testing.T) {
+	tests := []struct {
+		name string
+		v0   byte
+		nnn  uint16
+	}{
+		{"last byte, half an instruction", 0xff, 0xf00},
+		{"one past the end", 0x01, 0xfff},
+		{"largest possible", 0xff, 0xfff},
+		{"carries out of 12 bits", 0x10, 0xff8},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// LD V0, v0; JP V0, nnn
+			m := newMachineWithROM(t, []byte{0x60, tt.v0, 0xb0 | byte(tt.nnn>>8), byte(tt.nnn)})
+			step(t, m)
+			// A panic is reported by stepNoPanic; the state is still checked after it
+			_, err := stepNoPanic(t, m)
+			wantErrContaining(t, err, "jump past end of memory")
+			if m.pc != RomAddress+2*InstructionSize {
+				t.Errorf("pc = %04x, want %04x (the jump must not happen)", m.pc, RomAddress+2*InstructionSize)
+			}
+			if m.sp != 0 || m.regV[0] != tt.v0 {
+				t.Errorf("sp = %d, V0 = %02x, want 0 and %02x", m.sp, m.regV[0], tt.v0)
+			}
+		})
+	}
+}
+
+// With the quirk on the offset is Vx, and the check applies to that sum. Each program
+// is in range with one register and out of range with the other, so a check of the
+// wrong sum fails one of them.
+func TestJumpPastEndOfMemoryWithQuirk(t *testing.T) {
+	q := quirksWith(false, func(q *Quirks) { q.JumpTopNibbleVx = true })
+	// LD V0, 00; LD VF, ff; JP VF, f80: f80 + V0 is in range, f80 + VF (107f) is not
+	m := newMachineWithOpts(t, []byte{0x60, 0x00, 0x6f, 0xff, 0xbf, 0x80}, WithQuirks(q))
+	step(t, m)
+	step(t, m)
+	wantErrContaining(t, m.Step(), "jump past end of memory")
+	if want := uint16(RomAddress + 3*InstructionSize); m.pc != want {
+		t.Errorf("pc = %04x after the error, want %04x (the jump must not happen)", m.pc, want)
+	}
+	// LD V0, ff; LD VF, 00; JP VF, ff0: ff0 + VF is in range, ff0 + V0 (10ef) is not
+	m = newMachineWithOpts(t, []byte{0x60, 0xff, 0x6f, 0x00, 0xbf, 0xf0}, WithQuirks(q))
+	for range 3 {
+		step(t, m)
+	}
+	if m.pc != 0xff0 {
+		t.Errorf("pc = %04x, want 0ff0", m.pc)
+	}
+}
+
+// The last address that holds a whole instruction is accepted.
+func TestJumpV0ToLastInstruction(t *testing.T) {
+	// LD V0, fe; JP V0, f00
+	m := newMachineWithROM(t, []byte{0x60, 0xfe, 0xbf, 0x00})
+	step(t, m)
+	step(t, m)
+	if want := uint16(MemSize - InstructionSize); m.pc != want {
+		t.Errorf("pc = %04x, want %04x", m.pc, want)
 	}
 }
 
