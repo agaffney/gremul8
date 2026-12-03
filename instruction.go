@@ -6,15 +6,6 @@ const (
 	InstructionSize = 2
 )
 
-type InstrType int
-
-const (
-	InstrTypeNone InstrType = iota
-	InstrTypeClear
-	InstrTypeRet
-	// TODO
-)
-
 const (
 	InstrClear            uint16 = 0x00e0
 	InstrReturn                  = 0x00ee
@@ -65,24 +56,6 @@ const (
 		Fx85 - LD Vx, R
 	*/
 )
-
-/*
-type Instruction struct {
-	Type InstructionType
-	//Code [2]byte
-}
-
-func NewInstruction(data []byte) (Instruction, error) {
-	if len(data) != 2 {
-		return Instruction{}, errors.New("data must be 2 bytes")
-	}
-	tmp := binary.BigEndian.Uint16(data)
-	switch {
-	case tmp&InstrCls == InstrCls:
-		return Instruction{Type: InstrTypeCls}
-	}
-}
-*/
 
 type instruction [2]byte
 
