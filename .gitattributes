@@ -1,1 +1,1 @@
-testdata/*.txt text eol=lf
+machine/testdata/*.txt text eol=lf

@@ -1,4 +1,4 @@
-package gremul8
+package machine
 
 import (
 	"bytes"
@@ -38,7 +38,7 @@ var testQuirks = func() Quirks {
 // address. It has testQuirks, so draws don't wait for a tick.
 func newMachineWithROM(t *testing.T, rom []byte) *Machine {
 	t.Helper()
-	m := NewMachine(WithQuirks(testQuirks))
+	m := New(WithQuirks(testQuirks))
 	if err := m.Load(bytes.NewReader(rom)); err != nil {
 		t.Fatalf("loading program: %s", err)
 	}

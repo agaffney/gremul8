@@ -1,4 +1,4 @@
-package gremul8
+package machine
 
 import (
 	"bytes"
@@ -30,7 +30,7 @@ func setTimers(m *Machine, delay, sound uint8) {
 // WithQuirks among them replaces testQuirks.
 func newMachineWithOpts(t *testing.T, rom []byte, opts ...Option) *Machine {
 	t.Helper()
-	m := NewMachine(append([]Option{WithQuirks(testQuirks)}, opts...)...)
+	m := New(append([]Option{WithQuirks(testQuirks)}, opts...)...)
 	t.Cleanup(m.Close)
 	if err := m.Load(bytes.NewReader(rom)); err != nil {
 		t.Fatalf("loading program: %s", err)
@@ -70,7 +70,7 @@ const tickWait = 3 * time.Second
 // ---------------------------------------------------------------------------
 
 func TestTickDecrementsBothTimers(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	setTimers(m, 5, 3)
 	m.Tick()
 	wantTimers(t, m, 4, 2)
@@ -82,7 +82,7 @@ func TestTickDecrementsBothTimers(t *testing.T) {
 // start counting down again, which would make a ROM that waits on the timer hang
 // and make the sound play forever.
 func TestTickStopsAtZero(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	setTimers(m, 0, 0)
 	for range 3 {
 		m.Tick()
@@ -91,7 +91,7 @@ func TestTickStopsAtZero(t *testing.T) {
 }
 
 func TestTickCountsDownToZeroAndStops(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	setTimers(m, 3, 3)
 	for range 3 {
 		m.Tick()
@@ -115,7 +115,7 @@ func TestTickTimersAreIndependent(t *testing.T) {
 		{"full values", 255, 255, 254, 254},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := NewMachine()
+			m := New()
 			setTimers(m, tc.delay, tc.sound)
 			m.Tick()
 			wantTimers(t, m, tc.wantDelay, tc.wantSound)
@@ -160,11 +160,11 @@ func TestTimerCountdownSeenByProgram(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestTimersStartAtZero(t *testing.T) {
-	wantTimers(t, NewMachine(), 0, 0)
+	wantTimers(t, New(), 0, 0)
 }
 
 func TestLoadClearsTimers(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	setTimers(m, 200, 100)
 	if err := m.Load(bytes.NewReader([]byte{0x12, 0x00})); err != nil {
 		t.Fatal(err)
@@ -269,7 +269,7 @@ func TestAutoTickLoadClearsTimersAndDoesNotLeak(t *testing.T) {
 // A machine that has just been created is already reset: font in memory, pc at
 // the start of the program area, display clear.
 func TestNewMachineIsReset(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	if m.pc != RomAddress {
 		t.Errorf("pc = %03x, want %03x", m.pc, RomAddress)
 	}
@@ -281,7 +281,7 @@ func TestNewMachineIsReset(t *testing.T) {
 
 // WithAutoTick takes effect as soon as the machine exists, without a Load.
 func TestAutoTickRunsWithoutLoad(t *testing.T) {
-	m := NewMachine(WithAutoTick(true))
+	m := New(WithAutoTick(true))
 	t.Cleanup(m.Close)
 	setTimers(m, 200, 200)
 	eventually(t, tickWait, "the timers to tick down", func() bool {
@@ -372,7 +372,7 @@ func TestAutoTickConcurrentWithStepAndLoad(t *testing.T) {
 
 func TestCloseIsIdempotent(t *testing.T) {
 	for _, auto := range []bool{false, true} {
-		m := NewMachine(WithAutoTick(auto))
+		m := New(WithAutoTick(auto))
 		for range 3 {
 			if !noPanic(t, "Close", m.Close) {
 				return
@@ -414,7 +414,7 @@ func TestCloseStopsTickerGoroutine(t *testing.T) {
 	runtime.GC()
 	before := runtime.NumGoroutine()
 	for range 50 {
-		NewMachine(WithAutoTick(true)).Close()
+		New(WithAutoTick(true)).Close()
 	}
 	eventually(t, tickWait, "the ticker goroutines to exit", func() bool {
 		return runtime.NumGoroutine() <= before+5
@@ -426,7 +426,7 @@ func TestCloseStopsTickerGoroutine(t *testing.T) {
 // This checks the observable behaviour only: Stop() alone would silence the
 // ticker, so goroutine exit is covered by TestCloseStopsTickerGoroutine.
 func TestCloseStopsAutoTicking(t *testing.T) {
-	m := NewMachine(WithAutoTick(true))
+	m := New(WithAutoTick(true))
 	m.Close()
 	setTimers(m, 200, 200)
 	time.Sleep(6 * TickDuration)

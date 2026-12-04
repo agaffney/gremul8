@@ -1,4 +1,4 @@
-package gremul8
+package machine
 
 import (
 	"bytes"
@@ -1643,7 +1643,7 @@ func TestStoreLoadRoundTrip(t *testing.T) {
 // seededMachine returns a machine whose random numbers come from a fixed seed, so
 // that a test sees the same sequence on every run.
 func seededMachine(seed uint64) *Machine {
-	return NewMachine(WithQuirks(testQuirks), WithRng(rand.New(rand.NewPCG(seed, seed))))
+	return New(WithQuirks(testQuirks), WithRng(rand.New(rand.NewPCG(seed, seed))))
 }
 
 // draw runs a single CXKK instruction on the machine and returns the value it
@@ -1813,8 +1813,8 @@ func TestRandDefaultSourceIsSeededPerMachine(t *testing.T) {
 		return out
 	}
 	for name, mk := range map[string]func() *Machine{
-		"no option":  func() *Machine { return NewMachine() },
-		"nil source": func() *Machine { return NewMachine(WithRng(nil)) },
+		"no option":  func() *Machine { return New() },
+		"nil source": func() *Machine { return New(WithRng(nil)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			if a, b := first8(mk()), first8(mk()); a == b {

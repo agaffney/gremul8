@@ -1,4 +1,4 @@
-package gremul8
+package machine
 
 import (
 	"encoding/binary"
@@ -40,7 +40,7 @@ type Machine struct {
 	drawReadyTick uint64
 }
 
-func NewMachine(opts ...Option) *Machine {
+func New(opts ...Option) *Machine {
 	m := &Machine{
 		rng:    rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
 		quirks: QuirksCHIP8,

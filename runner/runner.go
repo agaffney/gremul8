@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agaffney/gremul8"
+	"github.com/agaffney/gremul8/machine"
 )
 
 const (
@@ -20,8 +20,8 @@ type (
 
 type Runner struct {
 	mu            sync.Mutex
-	machineOpts   []gremul8.Option
-	machine       *gremul8.Machine
+	machineOpts   []machine.Option
+	machine       *machine.Machine
 	stepsPerFrame int
 	soundFunc     SoundFunc
 	displayFunc   DisplayFunc
@@ -36,8 +36,8 @@ func NewRunner(opts ...Option) *Runner {
 			opt(r)
 		}
 	}
-	r.machineOpts = append(r.machineOpts, gremul8.WithAutoTick(false))
-	r.machine = gremul8.NewMachine(r.machineOpts...)
+	r.machineOpts = append(r.machineOpts, machine.WithAutoTick(false))
+	r.machine = machine.New(r.machineOpts...)
 	return r
 }
 
@@ -66,7 +66,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ticker := time.NewTicker(gremul8.TickDuration)
+	ticker := time.NewTicker(machine.TickDuration)
 	defer func() {
 		if r.soundFunc != nil {
 			r.soundFunc(false)

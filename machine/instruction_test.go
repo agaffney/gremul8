@@ -1,4 +1,4 @@
-package gremul8
+package machine
 
 import "testing"
 

@@ -1,4 +1,4 @@
-package gremul8
+package machine
 
 import (
 	"bytes"
@@ -29,7 +29,7 @@ func setKey(m *Machine, k uint8, down bool) {
 func TestKeyDownUpEveryKey(t *testing.T) {
 	for k := range uint8(16) {
 		t.Run(fmt.Sprintf("%X", k), func(t *testing.T) {
-			m := NewMachine()
+			m := New()
 			m.KeyDown(k)
 			for i, down := range m.keyPressed {
 				if down != (uint8(i) == k) {
@@ -47,7 +47,7 @@ func TestKeyDownUpEveryKey(t *testing.T) {
 // Keys are held down, not toggled: pressing twice is the same as pressing once,
 // and releasing a key that isn't down does nothing.
 func TestKeyDownUpAreNotToggles(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	m.KeyDown(3)
 	m.KeyDown(3)
 	if !m.keyPressed[3] {
@@ -69,7 +69,7 @@ func TestKeyDownUpAreNotToggles(t *testing.T) {
 func TestKeyOutOfRangeIgnored(t *testing.T) {
 	for _, k := range []uint8{16, 17, 0x1f, 0x20, 0x80, 0xff} {
 		t.Run(fmt.Sprintf("%02x", k), func(t *testing.T) {
-			m := NewMachine()
+			m := New()
 			if !noPanic(t, "KeyDown", func() { m.KeyDown(k) }) {
 				return
 			}
@@ -88,7 +88,7 @@ func TestKeyOutOfRangeIgnored(t *testing.T) {
 }
 
 func TestKeysAreIndependent(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	m.KeyDown(1)
 	m.KeyDown(6)
 	m.KeyDown(0xf)
@@ -501,7 +501,7 @@ func TestLoadAbandonsKeyWait(t *testing.T) {
 // frontend that wants a held key to carry over has to send KeyDown again after
 // loading.
 func TestLoadReleasesHeldKeys(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	for k := range uint8(16) {
 		m.KeyDown(k)
 	}
