@@ -503,3 +503,42 @@ func TestNewFramebufferSmallestSize(t *testing.T) {
 		t.Errorf("second draw did not collide and erase")
 	}
 }
+
+// Data returns the pixels indexed [y][x], one byte each, 1 for lit and 0 for not.
+func TestFramebufferData(t *testing.T) {
+	f := NewFramebuffer(DefaultFramebufferSizeX, DefaultFramebufferSizeY, QuirksCHIP8)
+	f.DrawSprite(3, 2, []byte{0xc0})
+	data := f.Data()
+	if len(data) != DefaultFramebufferSizeY {
+		t.Fatalf("%d rows, want %d", len(data), DefaultFramebufferSizeY)
+	}
+	for y, row := range data {
+		if len(row) != DefaultFramebufferSizeX {
+			t.Fatalf("row %d has %d pixels, want %d", y, len(row), DefaultFramebufferSizeX)
+		}
+		for x, p := range row {
+			want := byte(0)
+			if y == 2 && (x == 3 || x == 4) {
+				want = 1
+			}
+			if p != want {
+				t.Errorf("data[%d][%d] = %d, want %d", y, x, p, want)
+			}
+		}
+	}
+}
+
+// Data is a copy: changing it doesn't change the framebuffer, and drawing afterwards
+// doesn't change it.
+func TestFramebufferDataIsACopy(t *testing.T) {
+	f := NewFramebuffer(DefaultFramebufferSizeX, DefaultFramebufferSizeY, QuirksCHIP8)
+	data := f.Data()
+	data[0][0] = 1
+	if f.IsSet(0, 0) {
+		t.Errorf("changing the data lit the framebuffer's pixel")
+	}
+	f.DrawSprite(1, 0, []byte{0x80})
+	if data[0][1] != 0 {
+		t.Errorf("drawing after Data changed the copy")
+	}
+}

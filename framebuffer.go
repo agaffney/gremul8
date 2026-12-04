@@ -35,16 +35,26 @@ func NewFramebuffer(sizeX int, sizeY int, quirks Quirks) *Framebuffer {
 func (f *Framebuffer) Clone() *Framebuffer {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	tmpData := make([][]byte, f.sizeY)
-	for i := range f.sizeY {
-		tmpData[i] = slices.Clone(f.data[i])
-	}
 	return &Framebuffer{
-		data:   tmpData,
+		data:   f.cloneData(),
 		sizeX:  f.sizeX,
 		sizeY:  f.sizeY,
 		quirks: f.quirks,
 	}
+}
+
+func (f *Framebuffer) cloneData() [][]byte {
+	tmpData := make([][]byte, f.sizeY)
+	for i := range f.sizeY {
+		tmpData[i] = slices.Clone(f.data[i])
+	}
+	return tmpData
+}
+
+func (f *Framebuffer) Data() [][]byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cloneData()
 }
 
 func (f *Framebuffer) Size() (int, int) {

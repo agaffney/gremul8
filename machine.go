@@ -184,6 +184,12 @@ func (m *Machine) Step() error {
 	return nil
 }
 
+func (m *Machine) SoundActive() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.soundTimer > 0
+}
+
 func (m *Machine) evalInstr(instr instruction) error {
 	switch instr.nibble(0) {
 	case 0x0:
