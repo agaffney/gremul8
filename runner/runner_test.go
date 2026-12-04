@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
 	"io"
 	"math/rand/v2"
 	"runtime"
@@ -31,7 +33,7 @@ var noWait = func() machine.Quirks {
 type recorder struct {
 	mu     sync.Mutex
 	sounds []bool
-	frames [][][]byte
+	frames []image.Image
 }
 
 func (rec *recorder) sound(on bool) {
@@ -40,10 +42,10 @@ func (rec *recorder) sound(on bool) {
 	rec.sounds = append(rec.sounds, on)
 }
 
-func (rec *recorder) display(data [][]byte) {
+func (rec *recorder) display(img image.Image) {
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	rec.frames = append(rec.frames, data)
+	rec.frames = append(rec.frames, img)
 }
 
 func (rec *recorder) frameCount() int {
@@ -52,7 +54,7 @@ func (rec *recorder) frameCount() int {
 	return len(rec.frames)
 }
 
-func (rec *recorder) lastFrame() [][]byte {
+func (rec *recorder) lastFrame() image.Image {
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
 	if len(rec.frames) == 0 {
@@ -80,12 +82,34 @@ func frame(t *testing.T, r *Runner) {
 	}
 }
 
+// isLit reports whether the pixel at (x, y) of a frame is lit: anything but black.
+func isLit(img image.Image, x, y int) bool {
+	return color.GrayModel.Convert(img.At(x, y)).(color.Gray).Y != 0
+}
+
+// sameImage reports whether two frames have the same bounds and the same pixels lit.
+func sameImage(a, b image.Image) bool {
+	if a.Bounds() != b.Bounds() {
+		return false
+	}
+	r := a.Bounds()
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			if isLit(a, x, y) != isLit(b, x, y) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // lit counts the lit pixels in a frame.
-func lit(data [][]byte) int {
+func lit(img image.Image) int {
 	n := 0
-	for _, row := range data {
-		for _, p := range row {
-			if p != 0 {
+	b := img.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if isLit(img, x, y) {
 				n++
 			}
 		}
@@ -194,35 +218,29 @@ func TestFrameTicksBeforeSteps(t *testing.T) {
 }
 
 // A frame reports the screen as the program left it.
-func TestFrameDisplayData(t *testing.T) {
+func TestFrameDisplayImage(t *testing.T) {
 	r, rec := newRunner(t, drawOnStep(2), WithMachineOpts(machine.WithQuirks(noWait)))
 	frame(t, r)
-	data := rec.lastFrame()
-	if len(data) != machine.DefaultFramebufferSizeY {
-		t.Fatalf("%d rows, want %d", len(data), machine.DefaultFramebufferSizeY)
+	img := rec.lastFrame()
+	if want := image.Rect(0, 0, machine.DefaultFramebufferSizeX, machine.DefaultFramebufferSizeY); img.Bounds() != want {
+		t.Fatalf("bounds = %v, want %v", img.Bounds(), want)
 	}
-	for y, row := range data {
-		if len(row) != machine.DefaultFramebufferSizeX {
-			t.Fatalf("row %d has %d pixels, want %d", y, len(row), machine.DefaultFramebufferSizeX)
-		}
-	}
-	// The glyph "0" in its 4x5 box at (0, 0), indexed [y][x]
+	// The glyph "0" in its 4x5 box at (0, 0)
 	want := []string{"####", "#..#", "#..#", "#..#", "####"}
 	for y, w := range want {
 		for x, c := range w {
-			if got, want := data[y][x] != 0, c == '#'; got != want {
+			if got, want := isLit(img, x, y), c == '#'; got != want {
 				t.Errorf("pixel (%d, %d) lit = %v, want %v", x, y, got, want)
 			}
 		}
 	}
-	if got := lit(data); got != 14 {
+	if got := lit(img); got != 14 {
 		t.Errorf("%d pixels lit, want 14 (the glyph only)", got)
 	}
 }
 
-// The data a frame reports belongs to the callback: changing it doesn't change the next
-// frame, and the next frame doesn't change it.
-func TestFrameDisplayDataIsACopy(t *testing.T) {
+// The image a frame reports belongs to the callback: the next frame doesn't change it.
+func TestFrameDisplayImageIsASnapshot(t *testing.T) {
 	// The glyph is drawn in the first frame and erased in the second
 	rom := []byte{
 		0xa0, 0x50, // 200: LD I, font "0"
@@ -242,17 +260,7 @@ func TestFrameDisplayDataIsACopy(t *testing.T) {
 	}
 	// A buffer reused between frames would have been erased with the screen
 	if got := lit(first); got != 14 {
-		t.Errorf("%d pixels lit in the first frame's data after the second frame, want 14", got)
-	}
-	// And changing a frame's data doesn't reach the machine
-	for _, row := range rec.lastFrame() {
-		for x := range row {
-			row[x] = 1
-		}
-	}
-	frame(t, r)
-	if got := lit(rec.lastFrame()); got != 0 {
-		t.Errorf("%d pixels lit after changing the previous frame's data, want 0", got)
+		t.Errorf("%d pixels lit in the first frame's image after the second frame, want 14", got)
 	}
 }
 
@@ -306,7 +314,7 @@ func TestFrameError(t *testing.T) {
 	if !r.machine.SoundActive() {
 		t.Errorf("sound off: the steps before the bad instruction didn't run")
 	}
-	if n := lit(r.machine.Framebuffer().Data()); n != 0 {
+	if n := lit(r.machine.Framebuffer().Image()); n != 0 {
 		t.Errorf("%d pixels lit: the steps after the bad instruction ran", n)
 	}
 }
@@ -531,10 +539,10 @@ func TestKeyTapCompletesWaitForKey(t *testing.T) {
 	frame(t, r)
 	// The glyph for 7
 	want := []string{"####", "...#", "..#.", ".#..", ".#.."}
-	data := rec.lastFrame()
+	img := rec.lastFrame()
 	for y, w := range want {
 		for x, c := range w {
-			if got, want := data[y][x] != 0, c == '#'; got != want {
+			if got, want := isLit(img, x, y), c == '#'; got != want {
 				t.Fatalf("after the release: pixel (%d, %d) lit = %v, want %v (the glyph for 7)", x, y, got, want)
 			}
 		}
@@ -638,9 +646,9 @@ func TestCallbacksCanUseKeys(t *testing.T) {
 	rec := &recorder{}
 	r = NewRunner(
 		WithMachineOpts(machine.WithQuirks(noWait)),
-		WithDisplayFunc(func(data [][]byte) {
+		WithDisplayFunc(func(img image.Image) {
 			r.KeyDown(5)
-			rec.display(data)
+			rec.display(img)
 		}),
 	)
 	if err := r.Load(bytes.NewReader([]byte{
@@ -679,7 +687,7 @@ func TestCallbacksCanUseKeys(t *testing.T) {
 func TestCallbacksCanLoad(t *testing.T) {
 	var r *Runner
 	var loaded atomic.Bool
-	r = NewRunner(WithDisplayFunc(func([][]byte) {
+	r = NewRunner(WithDisplayFunc(func(image.Image) {
 		if loaded.CompareAndSwap(false, true) {
 			if err := r.Load(bytes.NewReader([]byte{0x12, 0x00})); err != nil {
 				t.Errorf("Load: %s", err)
@@ -776,8 +784,8 @@ func TestLoadIsAtomicWithFrames(t *testing.T) {
 	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	for i, data := range rec.frames {
-		if got := lit(data); got != 14 {
+	for i, img := range rec.frames {
+		if got := lit(img); got != 14 {
 			t.Fatalf("frame %d of %d: %d pixels lit, want 14: a load landed in the middle of a frame", i+1, frames, got)
 		}
 	}
@@ -802,7 +810,7 @@ func TestWithMachineOptsAccumulates(t *testing.T) {
 	halt := uint16(machine.RomAddress + len(rom))
 	rom = append(rom, 0x10|byte(halt>>8), byte(halt))
 
-	run := func() [][]byte {
+	run := func() image.Image {
 		r, rec := newRunner(t, rom, WithStepsPerFrame(len(rom)/2),
 			WithMachineOpts(machine.WithQuirks(noWait)),
 			WithMachineOpts(machine.WithRng(rand.New(rand.NewPCG(1, 2)))),
@@ -814,10 +822,8 @@ func TestWithMachineOptsAccumulates(t *testing.T) {
 	if lit(a) == 0 {
 		t.Fatalf("nothing drawn in the first frame: the quirks from the first WithMachineOpts were lost")
 	}
-	for y := range a {
-		if !bytes.Equal(a[y], b[y]) {
-			t.Fatalf("two runners with the same seed drew different digits: the generator from the second WithMachineOpts was lost")
-		}
+	if !sameImage(a, b) {
+		t.Fatalf("two runners with the same seed drew different digits: the generator from the second WithMachineOpts was lost")
 	}
 }
 
