@@ -100,6 +100,63 @@ func TestKeysAreIndependent(t *testing.T) {
 	}
 }
 
+// SetKeys sets the whole keypad at once: every key takes the state given for it, so
+// a key down before and not in the new state is released.
+func TestSetKeys(t *testing.T) {
+	m := New()
+	for k := range KeyCount {
+		var keys [KeyCount]bool
+		keys[k] = true
+		m.SetKeys(keys)
+		if m.keyPressed != keys {
+			t.Errorf("after SetKeys with only key %X down, keys = %v", k, m.keyPressed)
+		}
+	}
+	all := [KeyCount]bool{}
+	for k := range all {
+		all[k] = true
+	}
+	m.SetKeys(all)
+	if m.keyPressed != all {
+		t.Errorf("after SetKeys with every key down, keys = %v", m.keyPressed)
+	}
+	m.SetKeys([KeyCount]bool{})
+	if m.keyPressed != [KeyCount]bool{} {
+		t.Errorf("after SetKeys with no key down, keys = %v", m.keyPressed)
+	}
+}
+
+// SetKeys replaces the keypad rather than adding to it: keys pressed with KeyDown are
+// released unless the new state has them down.
+func TestSetKeysReplacesKeyDown(t *testing.T) {
+	m := New()
+	m.KeyDown(3)
+	m.KeyDown(5)
+	m.SetKeys([KeyCount]bool{5: true, 9: true})
+	if want := [KeyCount]bool{5: true, 9: true}; m.keyPressed != want {
+		t.Errorf("keys = %v, want only 5 and 9 down", m.keyPressed)
+	}
+}
+
+// The instructions that read the keypad see what SetKeys set: Ex9E skips for a key
+// set down, and Fx0A completes when SetKeys releases the key it saw pressed.
+func TestSetKeysSeenByInstructions(t *testing.T) {
+	m := newMachineWithROM(t, skipProgram(5, 0x9e))
+	m.SetKeys([KeyCount]bool{5: true})
+	step(t, m) // LD V0
+	step(t, m) // SKP V0
+	step(t, m) // LD V2 (LD V1 skipped)
+	if m.regV[1] != 0 || m.regV[2] != 2 {
+		t.Errorf("V1 = %d, V2 = %d, want 0 and 2: SKP should have skipped with key 5 set down", m.regV[1], m.regV[2])
+	}
+
+	m = newMachineWithROM(t, []byte{0xf3, 0x0a}) // LD V3, K
+	m.SetKeys([KeyCount]bool{9: true})
+	stepWaiting(t, m, 3, 0)
+	m.SetKeys([KeyCount]bool{})
+	stepFinished(t, m, 3, 9)
+}
+
 // ---------------------------------------------------------------------------
 // Ex9E / ExA1
 // ---------------------------------------------------------------------------
@@ -554,6 +611,8 @@ func TestKeysConcurrentWithStep(t *testing.T) {
 			m.KeyUp(7)
 			m.KeyDown(0x1f) // out of range, must be ignored
 			m.KeyUp(0x1f)
+			m.SetKeys([KeyCount]bool{7: true})
+			m.SetKeys([KeyCount]bool{})
 		}
 	}()
 	deadline := time.Now().Add(100 * time.Millisecond)
