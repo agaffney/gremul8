@@ -447,3 +447,68 @@ func TestCloseLeavesMachineUsable(t *testing.T) {
 		t.Errorf("V0 = %02x after Close and a Step, want 2a", v0)
 	}
 }
+
+// SoundActive reports whether the sound timer is running: from when Fx18 sets it to
+// a non-zero value until ticks run it down to zero.
+func TestSoundActive(t *testing.T) {
+	m := newMachineWithROM(t, []byte{
+		0x60, 0x02, // LD V0, 2
+		0xf0, 0x18, // LD ST, V0
+		0x61, 0x00, // LD V1, 0
+		0xf1, 0x18, // LD ST, V1
+	})
+	if m.SoundActive() {
+		t.Errorf("sound active on a new machine")
+	}
+	step(t, m)
+	step(t, m)
+	if !m.SoundActive() {
+		t.Errorf("sound not active after LD ST, 2")
+	}
+	m.Tick()
+	if !m.SoundActive() {
+		t.Errorf("sound not active after one tick of two")
+	}
+	m.Tick()
+	if m.SoundActive() {
+		t.Errorf("sound active after the timer ran down")
+	}
+	// Setting it to zero turns it off at once
+	if err := m.Load(bytes.NewReader([]byte{0x60, 0x02, 0xf0, 0x18, 0x61, 0x00, 0xf1, 0x18})); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		step(t, m)
+	}
+	if m.SoundActive() {
+		t.Errorf("sound active after LD ST, 0")
+	}
+}
+
+// SoundActive can be called while the machine runs and ticks on other goroutines.
+// (Run with -race.)
+func TestSoundActiveConcurrent(t *testing.T) {
+	// LD V0, ff; LD ST, V0; JP 200
+	m := newMachineWithROM(t, []byte{0x60, 0xff, 0xf0, 0x18, 0x12, 0x00})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 1000 {
+			if err := m.Step(); err != nil {
+				t.Errorf("Step: %s", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 1000 {
+			m.Tick()
+		}
+	}()
+	for range 1000 {
+		m.SoundActive()
+	}
+	wg.Wait()
+}
