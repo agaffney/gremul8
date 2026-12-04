@@ -714,29 +714,8 @@ func TestCallbacksCanLoad(t *testing.T) {
 	}
 }
 
-// The runner is the only thing that ticks its machine: an auto-tick option passed
-// through to the machine is overridden. Otherwise the timers would run twice as fast.
-func TestRunnerTurnsOffAutoTick(t *testing.T) {
-	r, rec := newRunner(t, []byte{
-		0x60, 0x02, // 200: LD V0, 2
-		0xf0, 0x18, // 202: LD ST, V0
-		0x12, 0x04, // 204: JP 204
-	}, WithMachineOpts(machine.WithAutoTick(true)))
-	// Stops the machine's own ticker, should the override ever fail and leave it running
-	t.Cleanup(r.machine.Close)
-	frame(t, r) // sets the sound timer to 2
-	// Long enough for an auto-ticker to run the timer down several times over
-	time.Sleep(10 * machine.TickDuration)
-	frame(t, r) // its tick takes the timer to 1
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	if len(rec.sounds) != 2 || !rec.sounds[0] || !rec.sounds[1] {
-		t.Errorf("sound reports = %v, want [true true]: only the runner's frames should tick", rec.sounds)
-	}
-}
-
-// WithMachineOpts keeps its own copy of the options. The runner adds an option of its
-// own after them, and that must not land in spare room in the caller's slice.
+// WithMachineOpts keeps its own copy of the options. A later WithMachineOpts adds to
+// them, and that must not land in spare room in the first caller's slice.
 func TestWithMachineOptsCopiesTheOptions(t *testing.T) {
 	var called bool
 	marker := func(*machine.Machine) { called = true }
@@ -745,7 +724,7 @@ func TestWithMachineOptsCopiesTheOptions(t *testing.T) {
 	// The slot just past the options, which an append in place would overwrite
 	spare := opts[:2]
 	spare[1] = marker
-	NewRunner(WithMachineOpts(opts...))
+	NewRunner(WithMachineOpts(opts...), WithMachineOpts(machine.WithRng(rand.New(rand.NewPCG(1, 2)))))
 	called = false
 	spare[1](machine.New())
 	if !called {

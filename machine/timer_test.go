@@ -9,11 +9,11 @@ import (
 	"time"
 )
 
-// Tests for the delay and sound timers and for the machine's ticking. The FX07,
+// Tests for the delay and sound timers and for ticking. The FX07,
 // FX15 and FX18 opcodes themselves are tested in opcode_test.go.
 
 // timers returns the timer values, taking the machine's lock so that it is safe
-// to call while an automatic ticker is running.
+// to call while another goroutine ticks or steps the machine.
 func timers(m *Machine) (delay, sound uint8) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -31,7 +31,6 @@ func setTimers(m *Machine, delay, sound uint8) {
 func newMachineWithOpts(t *testing.T, rom []byte, opts ...Option) *Machine {
 	t.Helper()
 	m := New(append([]Option{WithQuirks(testQuirks)}, opts...)...)
-	t.Cleanup(m.Close)
 	if err := m.Load(bytes.NewReader(rom)); err != nil {
 		t.Fatalf("loading program: %s", err)
 	}
@@ -44,26 +43,6 @@ func wantTimers(t *testing.T, m *Machine, wantDelay, wantSound uint8) {
 		t.Errorf("timers (delay, sound) = (%d, %d), want (%d, %d)", d, s, wantDelay, wantSound)
 	}
 }
-
-// eventually polls cond until it returns true, failing the test if it still has
-// not after timeout. Tests of the automatic ticker use it instead of one fixed
-// sleep followed by an exact check, so that a slow or stalled machine only makes
-// them slower, not flaky. (Checks that something does NOT happen can't work this
-// way and still use a fixed sleep.)
-func eventually(t *testing.T, timeout time.Duration, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %s waiting for %s", timeout, what)
-		}
-		time.Sleep(TickDuration / 4)
-	}
-}
-
-// How long the automatic-ticker tests will wait for something that should take a
-// few tick periods. It is far longer than needed on a healthy machine.
-const tickWait = 3 * time.Second
 
 // ---------------------------------------------------------------------------
 // Tick
@@ -173,7 +152,7 @@ func TestLoadClearsTimers(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Automatic ticking
+// Tick rate, reset and Load
 // ---------------------------------------------------------------------------
 
 // CHIP-8's timers count down at 60Hz.
@@ -191,79 +170,15 @@ var setBothTimersMax = []byte{
 	0xf0, 0x18, // LD ST, V0
 }
 
-func TestNoAutoTickByDefault(t *testing.T) {
+// The timers count down only when the machine is ticked: nothing ticks them in the
+// background.
+func TestTimersDoNotTickOnTheirOwn(t *testing.T) {
 	m := newMachineWithOpts(t, setBothTimersMax)
 	for range 3 {
 		step(t, m)
 	}
 	time.Sleep(3 * TickDuration)
 	wantTimers(t, m, 0xff, 0xff)
-}
-
-func TestAutoTickFalseDoesNotTick(t *testing.T) {
-	m := newMachineWithOpts(t, setBothTimersMax, WithAutoTick(false))
-	for range 3 {
-		step(t, m)
-	}
-	time.Sleep(3 * TickDuration)
-	wantTimers(t, m, 0xff, 0xff)
-}
-
-// With WithAutoTick, the timers count down on their own, together, and keep
-// doing so.
-func TestAutoTickCountsDownRepeatedly(t *testing.T) {
-	m := newMachineWithOpts(t, setBothTimersMax, WithAutoTick(true))
-	for range 3 {
-		step(t, m)
-	}
-	var d1, s1 uint8
-	eventually(t, tickWait, "both timers to tick down at least once", func() bool {
-		d1, s1 = timers(m)
-		return d1 < 0xff && s1 < 0xff
-	})
-	// It must go on ticking, not just fire once
-	eventually(t, tickWait, "the timers to keep counting down", func() bool {
-		d2, s2 := timers(m)
-		return d2 < d1 && s2 < s1
-	})
-}
-
-// An automatic ticker must also stop at zero, and stay there.
-func TestAutoTickStopsAtZero(t *testing.T) {
-	m := newMachineWithOpts(t, []byte{
-		0x60, 0x02, // LD V0, 2
-		0xf0, 0x15, // LD DT, V0
-		0xf0, 0x18, // LD ST, V0
-	}, WithAutoTick(true))
-	for range 3 {
-		step(t, m)
-	}
-	eventually(t, tickWait, "both timers to reach zero", func() bool {
-		d, s := timers(m)
-		return d == 0 && s == 0
-	})
-	// Give it a few more periods in which to wrongly wrap round
-	time.Sleep(4 * TickDuration)
-	wantTimers(t, m, 0, 0)
-}
-
-// Loading a program resets the machine, and the timers with it; the old ticker
-// must not carry on counting into the new run, and the machine must not collect a
-// goroutine for every Load.
-func TestAutoTickLoadClearsTimersAndDoesNotLeak(t *testing.T) {
-	m := newMachineWithOpts(t, setBothTimersMax, WithAutoTick(true))
-	runtime.GC()
-	before := runtime.NumGoroutine()
-	for range 50 {
-		if err := m.Load(bytes.NewReader(setBothTimersMax)); err != nil {
-			t.Fatal(err)
-		}
-		wantTimers(t, m, 0, 0)
-	}
-	time.Sleep(TickDuration)
-	if after := runtime.NumGoroutine(); after > before+5 {
-		t.Errorf("goroutines went from %d to %d over 50 Loads: tickers are leaking", before, after)
-	}
 }
 
 // A machine that has just been created is already reset: font in memory, pc at
@@ -279,172 +194,98 @@ func TestNewMachineIsReset(t *testing.T) {
 	wantTimers(t, m, 0, 0)
 }
 
-// WithAutoTick takes effect as soon as the machine exists, without a Load.
-func TestAutoTickRunsWithoutLoad(t *testing.T) {
-	m := New(WithAutoTick(true))
-	t.Cleanup(m.Close)
-	setTimers(m, 200, 200)
-	eventually(t, tickWait, "the timers to tick down", func() bool {
-		d, s := timers(m)
-		return d < 200 && s < 200
-	})
-}
-
 // Load must be atomic with respect to Step: a Step on another goroutine may see
 // the old program or the new one, but never the zeroed memory in between. The
 // program here is a jump to itself, so a Step that sees zeroed memory fails with
 // "unknown instruction: 0000". Run this under -race as well.
 func TestLoadIsAtomicWithStep(t *testing.T) {
-	for _, auto := range []bool{false, true} {
-		name := "manual ticks"
-		if auto {
-			name = "auto ticks"
-		}
-		t.Run(name, func(t *testing.T) {
-			rom := []byte{0x12, 0x00} // 0x200: JP 0x200
-			m := newMachineWithOpts(t, rom, WithAutoTick(auto))
+	rom := []byte{0x12, 0x00} // 0x200: JP 0x200
+	m := newMachineWithOpts(t, rom)
 
-			var done atomic.Bool
-			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer done.Store(true)
-				for range 3000 {
-					if err := m.Load(bytes.NewReader(rom)); err != nil {
-						t.Errorf("Load: %s", err)
-						return
-					}
-				}
-			}()
-
-			var stepErr error
-			steps := 0
-			for !done.Load() {
-				if err := m.Step(); err != nil {
-					stepErr = err
-					break
-				}
-				steps++
-			}
-			done.Store(true)
-			wg.Wait()
-			if stepErr != nil {
-				t.Errorf("Step failed during a concurrent Load (after %d steps): %s", steps, stepErr)
-			}
-		})
-	}
-}
-
-// Steps, Loads and automatic ticks all run on different goroutines here. Under
-// -race this catches unsynchronised access to the timers and the ticker; the
-// assertions check that a Load always leaves the timers cleared.
-func TestAutoTickConcurrentWithStepAndLoad(t *testing.T) {
-	rom := []byte{
-		0x60, 0xff, // LD V0, 0xff
-		0xf0, 0x15, // LD DT, V0
-		0xf1, 0x07, // LD V1, DT
-		0x12, 0x04, // JP 0x204
-	}
-	m := newMachineWithOpts(t, rom, WithAutoTick(true))
-	deadline := time.Now().Add(3 * TickDuration)
-	for time.Now().Before(deadline) {
-		step(t, m)
-	}
-	if d, _ := timers(m); d == 0 {
-		t.Errorf("delay timer is 0 after running a program that set it to 255")
-	}
-	for range 3 {
-		if err := m.Load(bytes.NewReader(rom)); err != nil {
-			t.Fatal(err)
-		}
-		wantTimers(t, m, 0, 0)
-		time.Sleep(TickDuration)
-		for range 4 {
-			step(t, m)
-		}
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Close
-// ---------------------------------------------------------------------------
-
-func TestCloseIsIdempotent(t *testing.T) {
-	for _, auto := range []bool{false, true} {
-		m := New(WithAutoTick(auto))
-		for range 3 {
-			if !noPanic(t, "Close", m.Close) {
+	var done atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer done.Store(true)
+		for range 3000 {
+			if err := m.Load(bytes.NewReader(rom)); err != nil {
+				t.Errorf("Load: %s", err)
 				return
 			}
 		}
-	}
-}
+	}()
 
-// Once closed, a machine refuses to load another program, whether or not it was
-// auto-ticking, and the refused Load leaves it as it was.
-func TestLoadAfterCloseFails(t *testing.T) {
-	for _, auto := range []bool{false, true} {
-		name := "no auto tick"
-		if auto {
-			name = "auto tick"
+	var stepErr error
+	steps := 0
+	for !done.Load() {
+		if err := m.Step(); err != nil {
+			stepErr = err
+			break
 		}
-		t.Run(name, func(t *testing.T) {
-			m := newMachineWithOpts(t, []byte{0x12, 0x00}, WithAutoTick(auto))
-			m.mu.Lock()
-			m.regV[0] = 7
-			m.mu.Unlock()
-			m.Close()
-			err := m.Load(bytes.NewReader([]byte{0x12, 0x00}))
-			wantErrContaining(t, err, "Close()")
-			m.mu.Lock()
-			v0 := m.regV[0]
-			m.mu.Unlock()
-			if v0 != 7 {
-				t.Errorf("a refused Load reset the machine: V0 = %d, want 7", v0)
+		steps++
+	}
+	done.Store(true)
+	wg.Wait()
+	if stepErr != nil {
+		t.Errorf("Step failed during a concurrent Load (after %d steps): %s", steps, stepErr)
+	}
+}
+
+// Steps, Loads and ticks all run on different goroutines here. Under -race this
+// catches unsynchronised access to the timers. Each round runs the program until the
+// timers have been seen to count down, so that ticks really did land between steps,
+// and then checks that a Load leaves both timers cleared.
+func TestTickConcurrentWithStepAndLoad(t *testing.T) {
+	rom := []byte{
+		0x60, 0xff, // 200: LD V0, 0xff
+		0xf0, 0x15, // 202: LD DT, V0
+		0xf0, 0x18, // 204: LD ST, V0
+		0xf1, 0x07, // 206: LD V1, DT
+		0x12, 0x06, // 208: JP 0x206
+	}
+	m := newMachineWithOpts(t, rom)
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			m.Tick()
+			runtime.Gosched()
+		}
+	}()
+	defer func() {
+		stop.Store(true)
+		wg.Wait()
+	}()
+	for round := range 3 {
+		// Step until both timers, set to 0xff by the program, have been ticked down but
+		// are still well clear of 0. At 0, the check after the Load would pass whatever
+		// Load did, and a tick can still land between this check and the Load, so a
+		// timer that gets too low first is set back to 0xff and the round goes on.
+		const margin = 16
+		deadline := time.Now().Add(5 * time.Second)
+		for steps := 0; ; steps++ {
+			step(t, m)
+			if d, s := timers(m); steps >= 3 && d < 0xff && s < 0xff {
+				if d > margin && s > margin {
+					break
+				}
+				setTimers(m, 0xff, 0xff)
 			}
-		})
-	}
-}
-
-// Closing a machine must stop its ticker goroutine, so that creating and closing
-// machines repeatedly doesn't pile up goroutines. Without Close, each auto-ticking
-// machine's goroutine lives for the life of the process.
-func TestCloseStopsTickerGoroutine(t *testing.T) {
-	runtime.GC()
-	before := runtime.NumGoroutine()
-	for range 50 {
-		New(WithAutoTick(true)).Close()
-	}
-	eventually(t, tickWait, "the ticker goroutines to exit", func() bool {
-		return runtime.NumGoroutine() <= before+5
-	})
-}
-
-// After Close the timers no longer count down by themselves. One tick that was
-// already on its way when Close was called may still land, so allow for one.
-// This checks the observable behaviour only: Stop() alone would silence the
-// ticker, so goroutine exit is covered by TestCloseStopsTickerGoroutine.
-func TestCloseStopsAutoTicking(t *testing.T) {
-	m := New(WithAutoTick(true))
-	m.Close()
-	setTimers(m, 200, 200)
-	time.Sleep(6 * TickDuration)
-	if d, s := timers(m); d < 199 || s < 199 {
-		t.Errorf("timers kept counting after Close: (%d, %d), want at least (199, 199)", d, s)
-	}
-}
-
-// Close doesn't disturb the machine's state or stop it being stepped.
-func TestCloseLeavesMachineUsable(t *testing.T) {
-	m := newMachineWithOpts(t, []byte{0x60, 0x2a}, WithAutoTick(true)) // LD V0, 0x2a
-	m.Close()
-	step(t, m)
-	m.mu.Lock()
-	v0 := m.regV[0]
-	m.mu.Unlock()
-	if v0 != 0x2a {
-		t.Errorf("V0 = %02x after Close and a Step, want 2a", v0)
+			if time.Now().After(deadline) {
+				d, s := timers(m)
+				t.Fatalf("round %d: the timers never settled between %d and 0xff while the program ran (delay %d, sound %d)",
+					round+1, margin, d, s)
+			}
+			runtime.Gosched()
+		}
+		if err := m.Load(bytes.NewReader(rom)); err != nil {
+			t.Fatal(err)
+		}
+		// A tick between the Load and this check can't change timers that are at 0
+		wantTimers(t, m, 0, 0)
 	}
 }
 
