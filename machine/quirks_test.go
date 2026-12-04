@@ -1,4 +1,4 @@
-package gremul8
+package machine
 
 import (
 	"bytes"
@@ -66,18 +66,18 @@ func TestQuirksCHIP8Preset(t *testing.T) {
 }
 
 func TestDefaultQuirksAreCHIP8(t *testing.T) {
-	if m := NewMachine(); m.quirks != QuirksCHIP8 {
+	if m := New(); m.quirks != QuirksCHIP8 {
 		t.Errorf("default quirks = %+v, want QuirksCHIP8", m.quirks)
 	}
 }
 
 func TestWithQuirksReplacesTheDefault(t *testing.T) {
 	q := quirksWith(false, nil)
-	if m := NewMachine(WithQuirks(q)); m.quirks != q {
+	if m := New(WithQuirks(q)); m.quirks != q {
 		t.Errorf("quirks = %+v, want %+v", m.quirks, q)
 	}
 	q = quirksWith(true, func(q *Quirks) { q.IncrementI = false })
-	if m := NewMachine(WithQuirks(q)); m.quirks != q {
+	if m := New(WithQuirks(q)); m.quirks != q {
 		t.Errorf("quirks = %+v, want %+v", m.quirks, q)
 	}
 }
@@ -85,10 +85,10 @@ func TestWithQuirksReplacesTheDefault(t *testing.T) {
 // The last option wins, and WithQuirks doesn't disturb the other options.
 func TestWithQuirksAmongOtherOptions(t *testing.T) {
 	a, b := quirksWith(true, nil), quirksWith(false, nil)
-	if m := NewMachine(WithQuirks(a), WithQuirks(b)); m.quirks != b {
+	if m := New(WithQuirks(a), WithQuirks(b)); m.quirks != b {
 		t.Errorf("quirks = %+v, want the later option's %+v", m.quirks, b)
 	}
-	m := NewMachine(WithAutoTick(true), WithQuirks(b), WithAutoTick(false))
+	m := New(WithAutoTick(true), WithQuirks(b), WithAutoTick(false))
 	defer m.Close()
 	if m.quirks != b || m.autoTick {
 		t.Errorf("quirks = %+v, autoTick = %v, want %+v, false", m.quirks, m.autoTick, b)
@@ -961,7 +961,7 @@ func TestQuirkDisplayWaitConcurrentTicks(t *testing.T) {
 // tests turn the wait off (testQuirks), so this is what shows that the tests that use
 // them run without the real default only on purpose.
 func TestDefaultMachineWaitsForDisplay(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	if err := m.Load(bytes.NewReader(displayWaitROM)); err != nil {
 		t.Fatal(err)
 	}

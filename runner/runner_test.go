@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agaffney/gremul8"
+	"github.com/agaffney/gremul8/machine"
 )
 
 // noWait is the CHIP-8 preset without the display wait, so that a draw shows in the
 // frame that runs it. Tests of the wait use the real preset.
-var noWait = func() gremul8.Quirks {
-	q := gremul8.QuirksCHIP8
+var noWait = func() machine.Quirks {
+	q := machine.QuirksCHIP8
 	q.DisplayWait = false
 	return q
 }()
@@ -100,7 +100,7 @@ func drawOnStep(n int) []byte {
 	}
 	rom = append(rom, 0xd0, 0x05) // DRW V0, V0, 5
 	// JP to itself
-	halt := uint16(gremul8.RomAddress + len(rom))
+	halt := uint16(machine.RomAddress + len(rom))
 	return append(rom, 0x10|byte(halt>>8), byte(halt))
 }
 
@@ -113,13 +113,13 @@ func drawOnStep(n int) []byte {
 func TestFrameRunsStepsPerFrame(t *testing.T) {
 	for _, n := range []int{2, 5, DefaultStepsPerFrame} {
 		rom := drawOnStep(n)
-		r, rec := newRunner(t, rom, WithStepsPerFrame(n), WithMachineOpts(gremul8.WithQuirks(noWait)))
+		r, rec := newRunner(t, rom, WithStepsPerFrame(n), WithMachineOpts(machine.WithQuirks(noWait)))
 		frame(t, r)
 		if got := lit(rec.lastFrame()); got == 0 {
 			t.Errorf("%d steps per frame: nothing drawn after one frame, want the draw at step %d", n, n)
 		}
 
-		r, rec = newRunner(t, rom, WithStepsPerFrame(n-1), WithMachineOpts(gremul8.WithQuirks(noWait)))
+		r, rec = newRunner(t, rom, WithStepsPerFrame(n-1), WithMachineOpts(machine.WithQuirks(noWait)))
 		frame(t, r)
 		if got := lit(rec.lastFrame()); got != 0 {
 			t.Errorf("%d steps per frame: %d pixels lit after one frame, want the draw at step %d not to have run", n-1, got, n)
@@ -133,7 +133,7 @@ func TestFrameRunsStepsPerFrame(t *testing.T) {
 
 func TestDefaultStepsPerFrame(t *testing.T) {
 	rom := drawOnStep(DefaultStepsPerFrame + 1)
-	r, rec := newRunner(t, rom, WithMachineOpts(gremul8.WithQuirks(noWait)))
+	r, rec := newRunner(t, rom, WithMachineOpts(machine.WithQuirks(noWait)))
 	frame(t, r)
 	if got := lit(rec.lastFrame()); got != 0 {
 		t.Errorf("%d pixels lit after one frame, want the draw at step %d not to have run", got, DefaultStepsPerFrame+1)
@@ -148,7 +148,7 @@ func TestDefaultStepsPerFrame(t *testing.T) {
 func TestStepsPerFrameAtLeastOne(t *testing.T) {
 	for _, n := range []int{0, -1} {
 		// The draw is the second instruction, so it needs two frames of one step
-		r, rec := newRunner(t, drawOnStep(2), WithStepsPerFrame(n), WithMachineOpts(gremul8.WithQuirks(noWait)))
+		r, rec := newRunner(t, drawOnStep(2), WithStepsPerFrame(n), WithMachineOpts(machine.WithQuirks(noWait)))
 		frame(t, r)
 		if got := lit(rec.lastFrame()); got != 0 {
 			t.Errorf("WithStepsPerFrame(%d): %d pixels lit after one frame, want one step per frame", n, got)
@@ -193,15 +193,15 @@ func TestFrameTicksBeforeSteps(t *testing.T) {
 
 // A frame reports the screen as the program left it.
 func TestFrameDisplayData(t *testing.T) {
-	r, rec := newRunner(t, drawOnStep(2), WithMachineOpts(gremul8.WithQuirks(noWait)))
+	r, rec := newRunner(t, drawOnStep(2), WithMachineOpts(machine.WithQuirks(noWait)))
 	frame(t, r)
 	data := rec.lastFrame()
-	if len(data) != gremul8.DefaultFramebufferSizeY {
-		t.Fatalf("%d rows, want %d", len(data), gremul8.DefaultFramebufferSizeY)
+	if len(data) != machine.DefaultFramebufferSizeY {
+		t.Fatalf("%d rows, want %d", len(data), machine.DefaultFramebufferSizeY)
 	}
 	for y, row := range data {
-		if len(row) != gremul8.DefaultFramebufferSizeX {
-			t.Fatalf("row %d has %d pixels, want %d", y, len(row), gremul8.DefaultFramebufferSizeX)
+		if len(row) != machine.DefaultFramebufferSizeX {
+			t.Fatalf("row %d has %d pixels, want %d", y, len(row), machine.DefaultFramebufferSizeX)
 		}
 	}
 	// The glyph "0" in its 4x5 box at (0, 0), indexed [y][x]
@@ -228,7 +228,7 @@ func TestFrameDisplayDataIsACopy(t *testing.T) {
 		0xd0, 0x05, // 204: DRW V0, V0, 5
 		0x12, 0x06, // 206: JP 206
 	}
-	r, rec := newRunner(t, rom, WithStepsPerFrame(2), WithMachineOpts(gremul8.WithQuirks(noWait)))
+	r, rec := newRunner(t, rom, WithStepsPerFrame(2), WithMachineOpts(machine.WithQuirks(noWait)))
 	frame(t, r)
 	first := rec.lastFrame()
 	if got := lit(first); got != 14 {
@@ -281,7 +281,7 @@ func TestFrameSound(t *testing.T) {
 
 // A frame without callbacks still runs.
 func TestFrameWithoutCallbacks(t *testing.T) {
-	r := NewRunner(WithMachineOpts(gremul8.WithQuirks(noWait)))
+	r := NewRunner(WithMachineOpts(machine.WithQuirks(noWait)))
 	if err := r.Load(bytes.NewReader(drawOnStep(2))); err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +299,7 @@ func TestFrameError(t *testing.T) {
 		0x00, 0x00, // 204: not an instruction
 		0xa0, 0x50, // 206: LD I, font "0"
 		0xd0, 0x05, // 208: DRW V0, V0, 5 (must not run)
-	}, WithStepsPerFrame(5), WithMachineOpts(gremul8.WithQuirks(noWait)))
+	}, WithStepsPerFrame(5), WithMachineOpts(machine.WithQuirks(noWait)))
 	wantErrContaining(t, r.Frame(), "unknown instruction")
 	if !r.machine.SoundActive() {
 		t.Errorf("sound off: the steps before the bad instruction didn't run")
@@ -315,7 +315,7 @@ func TestFrameError(t *testing.T) {
 
 func TestLoadError(t *testing.T) {
 	r := NewRunner()
-	big := make([]byte, gremul8.MemSize)
+	big := make([]byte, machine.MemSize)
 	if err := r.Load(bytes.NewReader(big)); err == nil {
 		t.Errorf("Load of a program larger than memory returned nil")
 	}
@@ -323,7 +323,7 @@ func TestLoadError(t *testing.T) {
 
 // Loading a program replaces the one that was running, and clears the screen.
 func TestLoadReplacesProgram(t *testing.T) {
-	r, rec := newRunner(t, drawOnStep(2), WithMachineOpts(gremul8.WithQuirks(noWait)))
+	r, rec := newRunner(t, drawOnStep(2), WithMachineOpts(machine.WithQuirks(noWait)))
 	frame(t, r)
 	if lit(rec.lastFrame()) == 0 {
 		t.Fatalf("nothing drawn by the first program")
@@ -349,7 +349,7 @@ func TestKeys(t *testing.T) {
 		0xd1, 0x15, // 20A: DRW V1, V1, 5
 		0x12, 0x0c, // 20C: JP 20C
 	}
-	r, rec := newRunner(t, rom, WithMachineOpts(gremul8.WithQuirks(noWait)))
+	r, rec := newRunner(t, rom, WithMachineOpts(machine.WithQuirks(noWait)))
 	frame(t, r)
 	if got := lit(rec.lastFrame()); got != 0 {
 		t.Fatalf("%d pixels lit before the key was pressed, want 0", got)
@@ -361,7 +361,7 @@ func TestKeys(t *testing.T) {
 	}
 
 	// And a released key is seen as released
-	r, rec = newRunner(t, rom, WithMachineOpts(gremul8.WithQuirks(noWait)))
+	r, rec = newRunner(t, rom, WithMachineOpts(machine.WithQuirks(noWait)))
 	r.KeyDown(5)
 	r.KeyUp(5)
 	frame(t, r)
@@ -415,11 +415,11 @@ func TestRunIsPaced(t *testing.T) {
 	// 250ms is 15 ticks; allow for a late start and a slow machine, but not for an
 	// unpaced loop, which would run thousands, nor for a Run that runs no frames
 	n := rec.frameCount()
-	if n > 2*int(period/gremul8.TickDuration) {
-		t.Errorf("%d frames in %s, want at most about %d", n, period, int(period/gremul8.TickDuration))
+	if n > 2*int(period/machine.TickDuration) {
+		t.Errorf("%d frames in %s, want at most about %d", n, period, int(period/machine.TickDuration))
 	}
 	if n == 0 {
-		t.Errorf("no frames in %s, want about %d", period, int(period/gremul8.TickDuration))
+		t.Errorf("no frames in %s, want about %d", period, int(period/machine.TickDuration))
 	}
 }
 
@@ -465,7 +465,7 @@ func TestCallbacksCanUseKeys(t *testing.T) {
 	var r *Runner
 	rec := &recorder{}
 	r = NewRunner(
-		WithMachineOpts(gremul8.WithQuirks(noWait)),
+		WithMachineOpts(machine.WithQuirks(noWait)),
 		WithDisplayFunc(func(data [][]byte) {
 			r.KeyDown(5)
 			rec.display(data)
@@ -541,12 +541,12 @@ func TestRunnerTurnsOffAutoTick(t *testing.T) {
 		0x60, 0x02, // 200: LD V0, 2
 		0xf0, 0x18, // 202: LD ST, V0
 		0x12, 0x04, // 204: JP 204
-	}, WithMachineOpts(gremul8.WithAutoTick(true)))
+	}, WithMachineOpts(machine.WithAutoTick(true)))
 	// Stops the machine's own ticker, should the override ever fail and leave it running
 	t.Cleanup(r.machine.Close)
 	frame(t, r) // sets the sound timer to 2
 	// Long enough for an auto-ticker to run the timer down several times over
-	time.Sleep(10 * gremul8.TickDuration)
+	time.Sleep(10 * machine.TickDuration)
 	frame(t, r) // its tick takes the timer to 1
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
@@ -559,15 +559,15 @@ func TestRunnerTurnsOffAutoTick(t *testing.T) {
 // own after them, and that must not land in spare room in the caller's slice.
 func TestWithMachineOptsCopiesTheOptions(t *testing.T) {
 	var called bool
-	marker := func(*gremul8.Machine) { called = true }
-	opts := make([]gremul8.Option, 1, 4)
-	opts[0] = gremul8.WithQuirks(noWait)
+	marker := func(*machine.Machine) { called = true }
+	opts := make([]machine.Option, 1, 4)
+	opts[0] = machine.WithQuirks(noWait)
 	// The slot just past the options, which an append in place would overwrite
 	spare := opts[:2]
 	spare[1] = marker
 	NewRunner(WithMachineOpts(opts...))
 	called = false
-	spare[1](gremul8.NewMachine())
+	spare[1](machine.New())
 	if !called {
 		t.Errorf("the caller's slice was written past its length")
 	}
@@ -580,7 +580,7 @@ func TestWithMachineOptsCopiesTheOptions(t *testing.T) {
 // almost never scheduled in the middle of a frame. It can't fail falsely either way.)
 func TestLoadIsAtomicWithFrames(t *testing.T) {
 	rom := drawOnStep(2)
-	r, rec := newRunner(t, rom, WithStepsPerFrame(2), WithMachineOpts(gremul8.WithQuirks(noWait)))
+	r, rec := newRunner(t, rom, WithStepsPerFrame(2), WithMachineOpts(machine.WithQuirks(noWait)))
 	const frames = 2000
 	var stop atomic.Bool
 	var wg sync.WaitGroup
@@ -627,13 +627,13 @@ func TestWithMachineOptsAccumulates(t *testing.T) {
 			0xd1, 0x25, // DRW V1, V2, 5
 		)
 	}
-	halt := uint16(gremul8.RomAddress + len(rom))
+	halt := uint16(machine.RomAddress + len(rom))
 	rom = append(rom, 0x10|byte(halt>>8), byte(halt))
 
 	run := func() [][]byte {
 		r, rec := newRunner(t, rom, WithStepsPerFrame(len(rom)/2),
-			WithMachineOpts(gremul8.WithQuirks(noWait)),
-			WithMachineOpts(gremul8.WithRng(rand.New(rand.NewPCG(1, 2)))),
+			WithMachineOpts(machine.WithQuirks(noWait)),
+			WithMachineOpts(machine.WithRng(rand.New(rand.NewPCG(1, 2)))),
 		)
 		frame(t, r)
 		return rec.lastFrame()

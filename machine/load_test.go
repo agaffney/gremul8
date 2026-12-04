@@ -1,4 +1,4 @@
-package gremul8
+package machine
 
 import (
 	"bytes"
@@ -8,7 +8,7 @@ import (
 )
 
 func TestNewMachineFramebufferDefaults(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	if m.framebuffer == nil {
 		t.Fatalf("no framebuffer created")
 	}
@@ -21,7 +21,7 @@ func TestNewMachineFramebufferDefaults(t *testing.T) {
 }
 
 func TestMachineDrawReachesFramebuffer(t *testing.T) {
-	m := NewMachine(WithQuirks(testQuirks))
+	m := New(WithQuirks(testQuirks))
 	// LD I, font "0"; DRW V0, V0, 5
 	if err := m.Load(bytes.NewReader([]byte{0xa0, 0x50, 0xd0, 0x05})); err != nil {
 		t.Fatal(err)
@@ -34,7 +34,7 @@ func TestMachineDrawReachesFramebuffer(t *testing.T) {
 }
 
 func TestLoadClearsFramebuffer(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	m.Framebuffer().DrawSprite(0, 0, []byte{0xff})
 	if err := m.Load(bytes.NewReader([]byte{0x12, 0x00})); err != nil {
 		t.Fatal(err)
@@ -45,7 +45,7 @@ func TestLoadClearsFramebuffer(t *testing.T) {
 }
 
 func TestLoadReadError(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	boom := errors.New("boom")
 	if err := m.Load(iotest.ErrReader(boom)); !errors.Is(err, boom) {
 		t.Errorf("Load error = %v, want %v", err, boom)
@@ -53,7 +53,7 @@ func TestLoadReadError(t *testing.T) {
 }
 
 func TestLoadReadErrorAfterData(t *testing.T) {
-	m := NewMachine()
+	m := New()
 	boom := errors.New("boom")
 	r := &errAfterReader{data: []byte{0x12, 0x00}, err: boom}
 	if err := m.Load(r); !errors.Is(err, boom) {
