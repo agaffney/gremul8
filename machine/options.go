@@ -12,12 +12,6 @@ func WithRng(r *rand.Rand) Option {
 	}
 }
 
-func WithAutoTick(autoTick bool) Option {
-	return func(m *Machine) {
-		m.autoTick = autoTick
-	}
-}
-
 func WithQuirks(quirks Quirks) Option {
 	return func(m *Machine) {
 		m.quirks = quirks

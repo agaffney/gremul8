@@ -3,6 +3,7 @@ package machine
 import (
 	"bytes"
 	"fmt"
+	"math/rand/v2"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -88,10 +89,11 @@ func TestWithQuirksAmongOtherOptions(t *testing.T) {
 	if m := New(WithQuirks(a), WithQuirks(b)); m.quirks != b {
 		t.Errorf("quirks = %+v, want the later option's %+v", m.quirks, b)
 	}
-	m := New(WithAutoTick(true), WithQuirks(b), WithAutoTick(false))
-	defer m.Close()
-	if m.quirks != b || m.autoTick {
-		t.Errorf("quirks = %+v, autoTick = %v, want %+v, false", m.quirks, m.autoTick, b)
+	// Two different generators, so that the order they are applied in shows
+	first, last := rand.New(rand.NewPCG(1, 2)), rand.New(rand.NewPCG(3, 4))
+	m := New(WithRng(first), WithQuirks(b), WithRng(last))
+	if m.quirks != b || m.rng != last {
+		t.Errorf("quirks = %+v, rng = %p, want %+v and the later generator (%p, not %p)", m.quirks, m.rng, b, last, first)
 	}
 }
 
@@ -784,26 +786,6 @@ func TestQuirkDisplayWaitLoadForgetsTicks(t *testing.T) {
 	}
 }
 
-// The tick that the auto-ticker produces counts as well as a call to Tick.
-func TestQuirkDisplayWaitAutoTick(t *testing.T) {
-	q := QuirksCHIP8
-	q.DisplayWait = true
-	m := newMachineWithOpts(t, displayWaitROM, WithQuirks(q), WithAutoTick(true))
-	step(t, m) // LD I
-	// The ticker fires every TickDuration (about 16ms); the margin is for a loaded machine
-	deadline := time.Now().Add(10 * time.Second)
-	for m.pc == firstDrawPC {
-		if time.Now().After(deadline) {
-			t.Fatalf("the draw never went through, pc = %03x", m.pc)
-		}
-		step(t, m)
-		time.Sleep(time.Millisecond)
-	}
-	if m.pc != secondDrawPC || litPixels(m.Framebuffer()) == 0 {
-		t.Errorf("pc = %03x, lit = %d, want 204 and a glyph", m.pc, litPixels(m.Framebuffer()))
-	}
-}
-
 // Errors in a draw are still reported once it runs. (Whether a draw that would
 // fail waits for a tick first is not pinned here.)
 func TestQuirkDisplayWaitStillReportsErrors(t *testing.T) {
@@ -1022,7 +1004,7 @@ func TestHelperOptionsOverrideTestQuirks(t *testing.T) {
 	}
 	// Among other options, and with a later WithQuirks winning over an earlier one
 	a, b := quirksWith(true, nil), quirksWith(false, nil)
-	m := newMachineWithOpts(t, displayWaitROM, WithQuirks(a), WithAutoTick(false), WithQuirks(b))
+	m := newMachineWithOpts(t, displayWaitROM, WithQuirks(a), WithRng(nil), WithQuirks(b))
 	if m.quirks != b {
 		t.Errorf("quirks = %+v, want the last one, %+v", m.quirks, b)
 	}

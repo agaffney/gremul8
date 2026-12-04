@@ -40,7 +40,6 @@ func NewRunner(opts ...Option) *Runner {
 			opt(r)
 		}
 	}
-	r.machineOpts = append(r.machineOpts, machine.WithAutoTick(false))
 	r.machine = machine.New(r.machineOpts...)
 	return r
 }

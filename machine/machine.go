@@ -23,7 +23,6 @@ const (
 
 type Machine struct {
 	mu            sync.Mutex
-	done          chan struct{}
 	quirks        Quirks
 	mem           [MemSize]byte
 	framebuffer   *Framebuffer
@@ -34,8 +33,6 @@ type Machine struct {
 	sp            uint16
 	delayTimer    uint8
 	soundTimer    uint8
-	autoTick      bool
-	autoTicker    *time.Ticker
 	keyPressed    [KeyCount]bool
 	waitKey       int
 	ticks         uint64
@@ -46,7 +43,6 @@ func New(opts ...Option) *Machine {
 	m := &Machine{
 		rng:    rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
 		quirks: QuirksCHIP8,
-		done:   make(chan struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -63,20 +59,6 @@ func (m *Machine) Framebuffer() *Framebuffer {
 	return m.framebuffer
 }
 
-func (m *Machine) Close() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	select {
-	case <-m.done:
-		return
-	default:
-	}
-	if m.autoTicker != nil {
-		m.autoTicker.Stop()
-	}
-	close(m.done)
-}
-
 func (m *Machine) Load(r io.Reader) error {
 	prgm, err := io.ReadAll(r)
 	if err != nil {
@@ -87,20 +69,12 @@ func (m *Machine) Load(r io.Reader) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	select {
-	case <-m.done:
-		return errors.New("Close() has already been called")
-	default:
-	}
 	m.reset()
 	copy(m.mem[RomAddress:], prgm)
 	return nil
 }
 
 func (m *Machine) reset() {
-	if m.autoTicker != nil {
-		m.autoTicker.Stop()
-	}
 	m.framebuffer.Clear()
 	m.mem = [MemSize]byte{}
 	m.pc = RomAddress
@@ -115,24 +89,6 @@ func (m *Machine) reset() {
 	m.drawReadyTick = 0
 	for i, ch := range BuiltinFont {
 		copy(m.mem[BuiltinFontAddress+(i*BuiltinFontWidth):], ch[:])
-	}
-	if m.autoTick {
-		if m.autoTicker == nil {
-			m.autoTicker = time.NewTicker(TickDuration)
-			go func() {
-				for {
-					select {
-					case <-m.autoTicker.C:
-					case <-m.done:
-						return
-					}
-					m.mu.Lock()
-					m.tick()
-					m.mu.Unlock()
-				}
-			}()
-		}
-		m.autoTicker.Reset(TickDuration)
 	}
 }
 
