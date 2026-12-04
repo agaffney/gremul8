@@ -20,11 +20,14 @@ type (
 
 type Runner struct {
 	mu            sync.Mutex
+	muKeyPressed  sync.Mutex
 	machineOpts   []machine.Option
 	machine       *machine.Machine
 	stepsPerFrame int
 	soundFunc     SoundFunc
 	displayFunc   DisplayFunc
+	keyPressed    [machine.KeyCount]bool
+	keyHeld       [machine.KeyCount]bool
 }
 
 func NewRunner(opts ...Option) *Runner {
@@ -44,6 +47,16 @@ func NewRunner(opts ...Option) *Runner {
 func (r *Runner) Frame() error {
 	r.mu.Lock()
 	r.machine.Tick()
+	// Apply current key state, both for keys pressed since the last frame and keys that
+	// have remained held down since the previous frame
+	r.muKeyPressed.Lock()
+	var keyStates [machine.KeyCount]bool
+	for k := range machine.KeyCount {
+		keyStates[k] = r.keyPressed[k] || r.keyHeld[k]
+	}
+	r.machine.SetKeys(keyStates)
+	r.keyPressed = [machine.KeyCount]bool{}
+	r.muKeyPressed.Unlock()
 	for range r.stepsPerFrame {
 		if err := r.machine.Step(); err != nil {
 			r.mu.Unlock()
@@ -88,13 +101,36 @@ func (r *Runner) Run(ctx context.Context) error {
 func (r *Runner) Load(reader io.Reader) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.machine.Load(reader)
+	if err := r.machine.Load(reader); err != nil {
+		return err
+	}
+	r.muKeyPressed.Lock()
+	r.keyHeld = [machine.KeyCount]bool{}
+	r.keyPressed = [machine.KeyCount]bool{}
+	r.muKeyPressed.Unlock()
+	return nil
 }
 
 func (r *Runner) KeyDown(k uint8) {
-	r.machine.KeyDown(k)
+	if int(k) >= machine.KeyCount {
+		return
+	}
+	r.muKeyPressed.Lock()
+	defer r.muKeyPressed.Unlock()
+	// Only show a key as just pressed if it wasn't already being held
+	if !r.keyHeld[k] {
+		r.keyPressed[k] = true
+	}
+	// Key is held down
+	r.keyHeld[k] = true
 }
 
 func (r *Runner) KeyUp(k uint8) {
-	r.machine.KeyUp(k)
+	if int(k) >= machine.KeyCount {
+		return
+	}
+	r.muKeyPressed.Lock()
+	defer r.muKeyPressed.Unlock()
+	// Key is no longer held down
+	r.keyHeld[k] = false
 }

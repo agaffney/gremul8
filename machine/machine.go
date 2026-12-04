@@ -17,6 +17,8 @@ const (
 	RomAddress         = 0x200
 	StackMaxDepth      = 30
 	TickDuration       = time.Second / 60
+	KeyCount           = 16
+	RegVCount          = 16
 )
 
 type Machine struct {
@@ -26,7 +28,7 @@ type Machine struct {
 	mem           [MemSize]byte
 	framebuffer   *Framebuffer
 	rng           *rand.Rand
-	regV          [16]uint8
+	regV          [RegVCount]uint8
 	regI          uint16
 	pc            uint16
 	sp            uint16
@@ -34,7 +36,7 @@ type Machine struct {
 	soundTimer    uint8
 	autoTick      bool
 	autoTicker    *time.Ticker
-	keyPressed    [16]bool
+	keyPressed    [KeyCount]bool
 	waitKey       int
 	ticks         uint64
 	drawReadyTick uint64
@@ -105,10 +107,10 @@ func (m *Machine) reset() {
 	m.sp = 0
 	m.delayTimer = 0
 	m.soundTimer = 0
-	m.regV = [16]uint8{}
+	m.regV = [RegVCount]uint8{}
 	m.regI = 0
 	m.waitKey = -1
-	m.keyPressed = [16]bool{}
+	m.keyPressed = [KeyCount]bool{}
 	m.ticks = 0
 	m.drawReadyTick = 0
 	for i, ch := range BuiltinFont {
@@ -153,7 +155,7 @@ func (m *Machine) Tick() {
 func (m *Machine) KeyDown(k uint8) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if k >= 16 {
+	if k >= KeyCount {
 		return
 	}
 	m.keyPressed[k] = true
@@ -162,10 +164,16 @@ func (m *Machine) KeyDown(k uint8) {
 func (m *Machine) KeyUp(k uint8) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if k >= 16 {
+	if k >= KeyCount {
 		return
 	}
 	m.keyPressed[k] = false
+}
+
+func (m *Machine) SetKeys(keyStates [KeyCount]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.keyPressed = keyStates
 }
 
 func (m *Machine) Step() error {

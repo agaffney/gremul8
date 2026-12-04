@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -360,13 +362,182 @@ func TestKeys(t *testing.T) {
 		t.Fatalf("nothing drawn after KeyDown(5)")
 	}
 
-	// And a released key is seen as released
+	// A tap between two frames is held for the next one, so the program sees it
 	r, rec = newRunner(t, rom, WithMachineOpts(machine.WithQuirks(noWait)))
 	r.KeyDown(5)
 	r.KeyUp(5)
 	frame(t, r)
+	if got := lit(rec.lastFrame()); got == 0 {
+		t.Errorf("nothing drawn after KeyDown(5) then KeyUp(5) between frames, want the tap seen")
+	}
+}
+
+// keyProbe returns a program that keeps the sound on for as long as key k is down, so
+// that each frame's sound report says whether the program saw the key down in that
+// frame. (Each frame's tick runs the timer down from 1, so a frame in which the key
+// is up reports the sound off.) Run it with newProbeRunner, so that every frame starts
+// at the top of the loop: otherwise a key check made at the end of one frame could set
+// the sound in the next.
+func keyProbe(k byte) []byte {
+	return []byte{
+		0x60, k, // 200: LD V0, k
+		0x64, 0x01, // 202: LD V4, 1
+		0xe0, 0xa1, // 204: SKNP V0
+		0xf4, 0x18, // 206: LD ST, V4 (skipped while the key is up)
+		0x12, 0x00, // 208: JP 200
+	}
+}
+
+// probeStepsPerFrame runs whole passes of keyProbe's loop each frame. A pass is 5
+// instructions with the key down and 4 with it up, and the runner changes key state only
+// between frames, so a frame of a common multiple of the two always ends between passes.
+const probeStepsPerFrame = 20
+
+// newProbeRunner returns a runner with keyProbe(k) loaded, running whole passes of
+// its loop each frame.
+func newProbeRunner(t *testing.T, k byte) (*Runner, *recorder) {
+	t.Helper()
+	return newRunner(t, keyProbe(k), WithStepsPerFrame(probeStepsPerFrame))
+}
+
+// probeFrames runs n frames and returns what the key probe saw in each: true if the key
+// was down.
+func probeFrames(t *testing.T, r *Runner, rec *recorder, n int) []bool {
+	t.Helper()
+	rec.mu.Lock()
+	start := len(rec.sounds)
+	rec.mu.Unlock()
+	for range n {
+		frame(t, r)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return slices.Clone(rec.sounds[start:])
+}
+
+func wantProbe(t *testing.T, what string, got, want []bool) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("%s: key seen down by frame = %v, want %v", what, got, want)
+	}
+}
+
+// A key held across frames is down in every frame until the frame after its release.
+func TestKeyHeldUntilReleased(t *testing.T) {
+	r, rec := newProbeRunner(t, 5)
+	wantProbe(t, "before the press", probeFrames(t, r, rec, 1), []bool{false})
+	r.KeyDown(5)
+	wantProbe(t, "while held", probeFrames(t, r, rec, 3), []bool{true, true, true})
+	r.KeyUp(5)
+	wantProbe(t, "after the release", probeFrames(t, r, rec, 2), []bool{false, false})
+}
+
+// A key pressed and released between two frames is down for exactly the next frame.
+func TestKeyTapHeldForOneFrame(t *testing.T) {
+	r, rec := newProbeRunner(t, 5)
+	r.KeyDown(5)
+	r.KeyUp(5)
+	wantProbe(t, "tap", probeFrames(t, r, rec, 3), []bool{true, false, false})
+}
+
+// A release and press again between two frames is too quick to tell from a hold: the
+// key reads down throughout, and goes up only after its last release.
+func TestKeyQuickRepressIsAHold(t *testing.T) {
+	r, rec := newProbeRunner(t, 5)
+	r.KeyDown(5)
+	r.KeyUp(5)
+	r.KeyDown(5)
+	wantProbe(t, "down, up, down", probeFrames(t, r, rec, 3), []bool{true, true, true})
+	r.KeyUp(5)
+	wantProbe(t, "after the release", probeFrames(t, r, rec, 1), []bool{false})
+}
+
+// Each key's state is kept apart: a tap of key 6 doesn't delay a press of key 5 made
+// after it.
+func TestKeysIndependent(t *testing.T) {
+	r, rec := newProbeRunner(t, 5)
+	r.KeyDown(6)
+	r.KeyUp(6)
+	r.KeyDown(5)
+	wantProbe(t, "key 5 after a tap of key 6", probeFrames(t, r, rec, 2), []bool{true, true})
+}
+
+// Repeated KeyDowns of a key that is already down, as a keyboard's auto-repeat sends,
+// don't count as new presses: the release still takes effect in the next frame.
+func TestKeyRepeatDoesNotDelayRelease(t *testing.T) {
+	r, rec := newProbeRunner(t, 5)
+	r.KeyDown(5)
+	wantProbe(t, "pressed", probeFrames(t, r, rec, 1), []bool{true})
+	for range 5 {
+		r.KeyDown(5)
+	}
+	r.KeyUp(5)
+	wantProbe(t, "after repeats and a release", probeFrames(t, r, rec, 2), []bool{false, false})
+}
+
+// Keys outside the keypad are ignored, and don't reach the key that shares their low
+// nibble.
+func TestKeyOutOfRangeIgnored(t *testing.T) {
+	r, rec := newProbeRunner(t, 0)
+	for _, k := range []uint8{0x10, 0x20, 0xff} {
+		if !keyNoPanic(t, "KeyDown", func() { r.KeyDown(k) }) || !keyNoPanic(t, "KeyUp", func() { r.KeyUp(k) }) {
+			return
+		}
+	}
+	r.KeyDown(0x10)
+	wantProbe(t, "key 0 after KeyDown(0x10)", probeFrames(t, r, rec, 2), []bool{false, false})
+}
+
+func keyNoPanic(t *testing.T, what string, fn func()) (ok bool) {
+	t.Helper()
+	defer func() {
+		if p := recover(); p != nil {
+			t.Errorf("%s panicked: %v", what, p)
+			ok = false
+		}
+	}()
+	fn()
+	return true
+}
+
+// Loading a program drops a tap that the old program hadn't seen yet.
+func TestLoadDropsTaps(t *testing.T) {
+	r, rec := newProbeRunner(t, 5)
+	r.KeyDown(5)
+	r.KeyUp(5)
+	if err := r.Load(bytes.NewReader(keyProbe(5))); err != nil {
+		t.Fatal(err)
+	}
+	wantProbe(t, "after Load", probeFrames(t, r, rec, 2), []bool{false, false})
+}
+
+// A tap between frames completes Fx0A, which needs to see the key down and then up:
+// down in the next frame, up in the one after.
+func TestKeyTapCompletesWaitForKey(t *testing.T) {
+	r, rec := newRunner(t, []byte{
+		0xf1, 0x0a, // 200: LD V1, K
+		0xf1, 0x29, // 202: LD F, V1
+		0x62, 0x00, // 204: LD V2, 0
+		0xd2, 0x25, // 206: DRW V2, V2, 5
+		0x12, 0x08, // 208: JP 208
+	}, WithMachineOpts(machine.WithQuirks(noWait)))
+	frame(t, r)
+	r.KeyDown(7)
+	r.KeyUp(7)
+	frame(t, r)
 	if got := lit(rec.lastFrame()); got != 0 {
-		t.Errorf("%d pixels lit after KeyDown(5) then KeyUp(5), want 0", got)
+		t.Fatalf("%d pixels lit in the frame the key went down, want 0 (Fx0A waits for the release)", got)
+	}
+	frame(t, r)
+	// The glyph for 7
+	want := []string{"####", "...#", "..#.", ".#..", ".#.."}
+	data := rec.lastFrame()
+	for y, w := range want {
+		for x, c := range w {
+			if got, want := data[y][x] != 0, c == '#'; got != want {
+				t.Fatalf("after the release: pixel (%d, %d) lit = %v, want %v (the glyph for 7)", x, y, got, want)
+			}
+		}
 	}
 }
 
@@ -459,8 +630,9 @@ func TestRunError(t *testing.T) {
 // A callback can press keys on the runner that called it, as a frontend that handles
 // input and drawing on one goroutine would, and the program sees them. The key is
 // pressed after the first frame's steps, so the program sees it in the second frame.
-// (The key methods take no runner lock today, so the deadlock guard only protects
-// against a change that makes them, or the callbacks, hold one.)
+// (The key methods take only the key lock, which Frame lets go of before it calls out,
+// so the deadlock guard protects against a change that makes Frame hold it, or the
+// runner's main lock, during the callbacks.)
 func TestCallbacksCanUseKeys(t *testing.T) {
 	var r *Runner
 	rec := &recorder{}
@@ -726,4 +898,224 @@ func wantErrContaining(t *testing.T, err error, substr string) {
 	if !strings.Contains(err.Error(), substr) {
 		t.Errorf("error = %q, want it to contain %q", err, substr)
 	}
+}
+
+// Keys pressed and released from another goroutine while Run runs. Run with -race, to
+// check that the key state is shared safely; the program must also see the final state.
+func TestKeysConcurrentWithRun(t *testing.T) {
+	r, rec := newProbeRunner(t, 5)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	var wg sync.WaitGroup
+	for k := range uint8(16) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				r.KeyDown(k)
+				r.KeyUp(k)
+			}
+		}()
+	}
+	wg.Wait()
+	rec.mu.Lock()
+	before := len(rec.sounds)
+	rec.mu.Unlock()
+	r.KeyDown(5)
+	// Wait for two frames in a row that see key 5 down, neither of them the first frame
+	// recorded here. That one may have started while the keys were still being hammered,
+	// with key 5 held at the time; every later one started after the hammering, when no
+	// key was held and a leftover tap shows in at most one frame. So two of those in a row
+	// need the final press.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rec.mu.Lock()
+		after := rec.sounds[before:]
+		n := len(after)
+		seen := n >= 3 && after[n-1] && after[n-2]
+		rec.mu.Unlock()
+		if seen {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("the program never saw key 5 held after the concurrent presses")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Run did not return after the context was cancelled")
+	}
+}
+
+// Loading a program releases every key, so that the new program starts with none
+// down, even one the frontend still has held: it reads up until it is pressed again.
+// The KeyUp that follows is harmless, and a new press is seen as usual.
+func TestLoadReleasesHeldKeys(t *testing.T) {
+	r, rec := newProbeRunner(t, 5)
+	r.KeyDown(5)
+	wantProbe(t, "held", probeFrames(t, r, rec, 1), []bool{true})
+	if err := r.Load(bytes.NewReader(keyProbe(5))); err != nil {
+		t.Fatal(err)
+	}
+	wantProbe(t, "after Load", probeFrames(t, r, rec, 2), []bool{false, false})
+	r.KeyUp(5)
+	wantProbe(t, "after the release", probeFrames(t, r, rec, 1), []bool{false})
+	r.KeyDown(5)
+	wantProbe(t, "pressed again", probeFrames(t, r, rec, 2), []bool{true, true})
+}
+
+// A KeyDown repeated for a key that was held across a Load, as auto-repeat sends, counts
+// as a new press in the new program.
+func TestKeyRepeatAfterLoadIsAPress(t *testing.T) {
+	r, rec := newProbeRunner(t, 5)
+	r.KeyDown(5)
+	if err := r.Load(bytes.NewReader(keyProbe(5))); err != nil {
+		t.Fatal(err)
+	}
+	wantProbe(t, "after Load", probeFrames(t, r, rec, 1), []bool{false})
+	r.KeyDown(5)
+	wantProbe(t, "after a repeat", probeFrames(t, r, rec, 2), []bool{true, true})
+}
+
+// A Load that fails leaves the old program running with the keys as they were.
+func TestFailedLoadKeepsHeldKeys(t *testing.T) {
+	r, rec := newProbeRunner(t, 5)
+	r.KeyDown(5)
+	wantProbe(t, "held", probeFrames(t, r, rec, 1), []bool{true})
+	if err := r.Load(bytes.NewReader(make([]byte, machine.MemSize))); err == nil {
+		t.Fatalf("Load of a program larger than memory returned nil")
+	}
+	wantProbe(t, "still held after the failed Load", probeFrames(t, r, rec, 2), []bool{true, true})
+}
+
+// A Load that fails also keeps a tap that hasn't been seen yet: the old program sees it
+// in the next frame.
+func TestFailedLoadKeepsTaps(t *testing.T) {
+	r, rec := newProbeRunner(t, 5)
+	wantProbe(t, "before the tap", probeFrames(t, r, rec, 1), []bool{false})
+	r.KeyDown(5)
+	r.KeyUp(5)
+	if err := r.Load(bytes.NewReader(make([]byte, machine.MemSize))); err == nil {
+		t.Fatalf("Load of a program larger than memory returned nil")
+	}
+	wantProbe(t, "tap after the failed Load", probeFrames(t, r, rec, 2), []bool{true, false})
+}
+
+// blockingReader blocks every Read until it is released, like a slow download. It
+// closes reading when the first Read starts.
+type blockingReader struct {
+	reading chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingReader) Read([]byte) (int, error) {
+	b.once.Do(func() { close(b.reading) })
+	<-b.release
+	return 0, io.EOF
+}
+
+// KeyDown and KeyUp don't wait for a Load that is still reading its program, so a
+// frontend's input handling doesn't stall on a slow reader.
+func TestKeysDuringSlowLoad(t *testing.T) {
+	r := NewRunner()
+	br := &blockingReader{reading: make(chan struct{}), release: make(chan struct{})}
+	loaded := make(chan error, 1)
+	go func() { loaded <- r.Load(br) }()
+	defer func() {
+		close(br.release)
+		<-loaded
+	}()
+	select {
+	case <-br.reading:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Load never started reading its program")
+	}
+	keys := make(chan struct{})
+	go func() {
+		r.KeyDown(5)
+		r.KeyUp(5)
+		close(keys)
+	}()
+	select {
+	case <-keys:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("KeyDown/KeyUp blocked while Load was reading its program")
+	}
+}
+
+// KeyDown and KeyUp don't wait for a frame's steps to finish: the runner holds the key
+// state only while it hands it to the machine. Otherwise a frontend's input handling
+// would stall for every frame. The frame here is sized to run for about half a second;
+// the key calls must return quickly, and while it is still running. If the frame ends
+// first, it was too short to show anything, and the test tries again with a longer one.
+func TestKeysDuringLongFrame(t *testing.T) {
+	// How long the key calls may take while a frame runs
+	const keyCallLimit = 100 * time.Millisecond
+	// The program turns the sound on in its first steps, then loops, so that the sound
+	// shows when a frame has got past applying the keys and into its steps
+	rom := []byte{
+		0x60, 0xff, // 200: LD V0, ff
+		0xf0, 0x18, // 202: LD ST, V0
+		0x12, 0x04, // 204: JP 204
+	}
+	// Time a frame of a known length, to size one that takes about half a second
+	const calSteps = 1_000_000
+	cal, _ := newRunner(t, rom, WithStepsPerFrame(calSteps))
+	start := time.Now()
+	frame(t, cal)
+	steps := int(float64(calSteps) * float64(500*time.Millisecond) / float64(max(time.Since(start), time.Microsecond)))
+
+	// keysDuringFrame runs a frame of the given length and presses a key while it runs.
+	// It reports false if the frame ended before the key calls returned.
+	keysDuringFrame := func(steps int) bool {
+		r, _ := newRunner(t, rom, WithStepsPerFrame(steps))
+		done := make(chan error, 1)
+		go func() { done <- r.Frame() }()
+		finished := false
+		defer func() {
+			if !finished {
+				<-done
+			}
+		}()
+		// Wait until the frame is running its steps
+		for !r.machine.SoundActive() {
+			select {
+			case <-done:
+				// Over before it was seen running
+				finished = true
+				return false
+			default:
+			}
+			runtime.Gosched()
+		}
+		start := time.Now()
+		r.KeyDown(5)
+		r.KeyUp(5)
+		elapsed := time.Since(start)
+		if elapsed >= keyCallLimit {
+			t.Errorf("KeyDown/KeyUp took %s during a frame of %d steps, want them not to wait for its steps", elapsed, steps)
+			return true
+		}
+		select {
+		case <-done:
+			// Quick, but the frame was over by then: too short a frame to tell
+			finished = true
+			return false
+		default:
+		}
+		return true
+	}
+	for range 3 {
+		if keysDuringFrame(steps) {
+			return
+		}
+		steps *= 4
+	}
+	t.Fatalf("every frame, up to %d steps, ended before the key calls returned: the frames were too short to tell, or the key calls waited for each frame to end", steps/4)
 }
