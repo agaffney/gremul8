@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"image"
 	"io"
 	"sync"
 	"time"
@@ -15,7 +16,7 @@ const (
 
 type (
 	SoundFunc   func(bool)
-	DisplayFunc func([][]byte)
+	DisplayFunc func(image.Image)
 )
 
 type Runner struct {
@@ -64,13 +65,13 @@ func (r *Runner) Frame() error {
 		}
 	}
 	soundActive := r.machine.SoundActive()
-	displayData := r.machine.Framebuffer().Data()
+	displayImage := r.machine.Framebuffer().Image()
 	r.mu.Unlock()
 	if r.soundFunc != nil {
 		r.soundFunc(soundActive)
 	}
 	if r.displayFunc != nil {
-		r.displayFunc(displayData)
+		r.displayFunc(displayImage)
 	}
 	return nil
 }

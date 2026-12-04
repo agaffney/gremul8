@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"image"
 	"slices"
 	"strings"
 	"sync"
@@ -9,6 +10,9 @@ import (
 const (
 	DefaultFramebufferSizeX = 64
 	DefaultFramebufferSizeY = 32
+
+	// White value in color.Gray
+	grayColorLit = 255
 )
 
 type Framebuffer struct {
@@ -35,26 +39,16 @@ func NewFramebuffer(sizeX int, sizeY int, quirks Quirks) *Framebuffer {
 func (f *Framebuffer) Clone() *Framebuffer {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return &Framebuffer{
-		data:   f.cloneData(),
-		sizeX:  f.sizeX,
-		sizeY:  f.sizeY,
-		quirks: f.quirks,
-	}
-}
-
-func (f *Framebuffer) cloneData() [][]byte {
 	tmpData := make([][]byte, f.sizeY)
 	for i := range f.sizeY {
 		tmpData[i] = slices.Clone(f.data[i])
 	}
-	return tmpData
-}
-
-func (f *Framebuffer) Data() [][]byte {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.cloneData()
+	return &Framebuffer{
+		data:   tmpData,
+		sizeX:  f.sizeX,
+		sizeY:  f.sizeY,
+		quirks: f.quirks,
+	}
 }
 
 func (f *Framebuffer) Size() (int, int) {
@@ -143,4 +137,24 @@ func (f *Framebuffer) String() string {
 		sb.WriteByte('\n')
 	}
 	return sb.String()
+}
+
+func (f *Framebuffer) Image() image.Image {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	pixData := make([]byte, f.sizeX*f.sizeY)
+	for i := range f.data {
+		for j, pixel := range f.data[i] {
+			if pixel > 0 {
+				// Set value to "lit" value for color.Gray
+				pixel = grayColorLit
+			}
+			pixData[(i*f.sizeX)+j] = pixel
+		}
+	}
+	return &image.Gray{
+		Pix:    pixData,
+		Rect:   image.Rect(0, 0, f.sizeX, f.sizeY),
+		Stride: f.sizeX,
+	}
 }

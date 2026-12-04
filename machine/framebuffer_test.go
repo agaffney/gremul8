@@ -2,7 +2,10 @@ package machine
 
 import (
 	"fmt"
+	"image"
+	"image/color"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -504,41 +507,80 @@ func TestNewFramebufferSmallestSize(t *testing.T) {
 	}
 }
 
-// Data returns the pixels indexed [y][x], one byte each, 1 for lit and 0 for not.
-func TestFramebufferData(t *testing.T) {
+// Image returns the screen as an image of the framebuffer's size, with lit pixels white
+// and unlit ones black, so that a frontend can draw it as it is.
+func TestFramebufferImage(t *testing.T) {
 	f := NewFramebuffer(DefaultFramebufferSizeX, DefaultFramebufferSizeY, QuirksCHIP8)
 	f.DrawSprite(3, 2, []byte{0xc0})
-	data := f.Data()
-	if len(data) != DefaultFramebufferSizeY {
-		t.Fatalf("%d rows, want %d", len(data), DefaultFramebufferSizeY)
+	img := f.Image()
+	if want := image.Rect(0, 0, DefaultFramebufferSizeX, DefaultFramebufferSizeY); img.Bounds() != want {
+		t.Fatalf("bounds = %v, want %v", img.Bounds(), want)
 	}
-	for y, row := range data {
-		if len(row) != DefaultFramebufferSizeX {
-			t.Fatalf("row %d has %d pixels, want %d", y, len(row), DefaultFramebufferSizeX)
-		}
-		for x, p := range row {
-			want := byte(0)
+	for y := range DefaultFramebufferSizeY {
+		for x := range DefaultFramebufferSizeX {
+			want := color.Gray{Y: 0}
 			if y == 2 && (x == 3 || x == 4) {
-				want = 1
+				want = color.Gray{Y: 0xff}
 			}
-			if p != want {
-				t.Errorf("data[%d][%d] = %d, want %d", y, x, p, want)
+			if got := color.GrayModel.Convert(img.At(x, y)).(color.Gray); got != want {
+				t.Errorf("pixel (%d, %d) = %v, want %v", x, y, got, want)
 			}
 		}
 	}
 }
 
-// Data is a copy: changing it doesn't change the framebuffer, and drawing afterwards
-// doesn't change it.
-func TestFramebufferDataIsACopy(t *testing.T) {
+// Image is a snapshot: drawing afterwards doesn't change it.
+func TestFramebufferImageIsASnapshot(t *testing.T) {
 	f := NewFramebuffer(DefaultFramebufferSizeX, DefaultFramebufferSizeY, QuirksCHIP8)
-	data := f.Data()
-	data[0][0] = 1
-	if f.IsSet(0, 0) {
-		t.Errorf("changing the data lit the framebuffer's pixel")
-	}
+	img := f.Image()
 	f.DrawSprite(1, 0, []byte{0x80})
-	if data[0][1] != 0 {
-		t.Errorf("drawing after Data changed the copy")
+	if c := color.GrayModel.Convert(img.At(1, 0)).(color.Gray); c.Y != 0 {
+		t.Errorf("drawing after Image changed the image: pixel (1, 0) = %v", c)
 	}
+}
+
+// Image follows the framebuffer's own size, not the default one: the bounds, and each
+// row's pixels in the right place, for a size that is neither square nor 64x32.
+func TestFramebufferImageOtherSize(t *testing.T) {
+	const w, h = 10, 3
+	f := NewFramebuffer(w, h, QuirksCHIP8)
+	// The last pixel of the last row, and the first of the middle row
+	f.DrawSprite(w-1, h-1, []byte{0x80})
+	f.DrawSprite(0, 1, []byte{0x80})
+	img := f.Image()
+	if want := image.Rect(0, 0, w, h); img.Bounds() != want {
+		t.Fatalf("bounds = %v, want %v", img.Bounds(), want)
+	}
+	for y := range h {
+		for x := range w {
+			want := uint8(0)
+			if (x == w-1 && y == h-1) || (x == 0 && y == 1) {
+				want = 0xff
+			}
+			if got := color.GrayModel.Convert(img.At(x, y)).(color.Gray).Y; got != want {
+				t.Errorf("pixel (%d, %d) = %d, want %d", x, y, got, want)
+			}
+		}
+	}
+}
+
+// Image can be taken while the framebuffer is drawn to from another goroutine, as a
+// frontend does while the machine runs. (Run with -race.)
+func TestFramebufferImageConcurrentWithDraw(t *testing.T) {
+	f := NewFramebuffer(DefaultFramebufferSizeX, DefaultFramebufferSizeY, QuirksCHIP8)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 1000 {
+			f.DrawSprite(i%DefaultFramebufferSizeX, i%DefaultFramebufferSizeY, []byte{0xff})
+			if i%100 == 0 {
+				f.Clear()
+			}
+		}
+	}()
+	for range 1000 {
+		f.Image()
+	}
+	wg.Wait()
 }
