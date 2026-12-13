@@ -7,10 +7,13 @@ all: $(BINARY)
 clean:
 	rm -f $(BINARY)
 
-$(BINARY): $(shell find -name '*.go')
-	go build -o $(BINARY) cmd/$(BINARY)
+$(BINARY): mod-tidy $(shell find -name '*.go')
+	go build -o $(BINARY) ./cmd/$(BINARY)
 
-.PHONY: test
+.PHONY: test mod-tidy
 
-test:
+test: mod-tidy
 	go test -v ./...
+	
+mod-tidy:
+	go mod tidy
